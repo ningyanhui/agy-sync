@@ -13,14 +13,13 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 from agy_sync.bundle_sync import apply_pull, plan_pull, prepare_push  # noqa: E402
 from agy_sync.config_store import load_sync_config, utc_now_iso  # noqa: E402
-from agy_sync.gdrive_api import run_direct_gdrive_sync  # noqa: E402
 from agy_sync.paths import SyncPaths  # noqa: E402
 from agy_sync.progress import update_progress  # noqa: E402
 
 
 def run_worker(paths: SyncPaths, transport_override: str = "") -> int:
     cfg = load_sync_config(paths)
-    transport = transport_override or str(cfg.get("transport") or "gdrive-api")
+    transport = transport_override or str(cfg.get("transport") or "drive-folder")
     now = utc_now_iso()
     update_progress(
         paths,
@@ -37,9 +36,7 @@ def run_worker(paths: SyncPaths, transport_override: str = "") -> int:
     )
 
     try:
-        if transport == "gdrive-api":
-            res = run_direct_gdrive_sync(paths, cfg)
-        elif transport == "drive-folder":
+        if transport == "drive-folder":
             folder = (cfg.get("driveFolderPath") or "").strip()
             if not folder:
                 raise RuntimeError("Drive folder path is not configured.")

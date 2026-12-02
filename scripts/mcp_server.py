@@ -52,7 +52,7 @@ TOOLS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "syncEnabled": {"type": "boolean"},
-                "transport": {"type": "string", "enum": ["gdrive-cli", "gdrive-api", "drive-folder"]},
+                "transport": {"type": "string", "enum": ["gdrive-cli", "drive-folder"]},
                 "driveFolderPath": {"type": "string"},
                 "driveRootFolderId": {"type": "string"},
                 "driveRootName": {"type": "string"},

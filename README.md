@@ -18,10 +18,9 @@
 
 ## Key Features
 
-- **3 Google Drive Transport Modes**:
-  - **Direct Google Drive API (`gdrive-api`)**: Standalone OAuth 2.0 (PKCE) with `drive.file` scope — works directly from the Left Sidebar Global view and Right Aux Pane with **zero chat conversation required**.
+- **2 Google Drive Transport Modes**:
+  - **Local Drive Folder (`drive-folder`)**: Direct sync via Google Drive for Desktop — **zero OAuth setup**, pure background execution with live 5-stage progress bar and silent auto-sync.
   - **Official `gdrive` plugin (`gdrive-cli`)**: Zero OAuth setup inside Antigravity conversations.
-  - **Local Drive Folder (`drive-folder`)**: Direct sync via Google Drive for Desktop.
 - **4-Tab Visual Control Center** (with Light/Dark theme adaptation & live `中 / EN` toggle):
   1. **Overview**: Master sync switch, **Sync Now** button, transport settings, and 6 module toggles.
   2. **Skills & Plugins**: Auto-separated **Plugins**, **Rules**, and **Skills** cards with per-item & batch switches (`Synced` vs `Local Only`), plus pending remote deletion confirmations.

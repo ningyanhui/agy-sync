@@ -2,6 +2,11 @@
 
 All notable changes to `agy-sync` are documented in this file.
 
+## [1.4.0] - 2026-12-02
+
+### Removed
+- **OAuth 2.0 (`gdrive-api`) Mode**: Removed standalone Google Cloud OAuth 2.0 Client ID / PKCE setup (`gdrive_api.py`, `oauth_callback_worker.py`, and panel OAuth UI) to keep setup effortless for individual users. Only **Local Drive Folder (`drive-folder`)** and **Official `gdrive` plugin (`gdrive-cli`)** remain.
+
 ## [1.3.1] - 2026-12-02
 
 ### Fixed

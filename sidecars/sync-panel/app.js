@@ -105,15 +105,6 @@ const I18N = {
     undoBtn: '撤销',
     currentDeviceBadge: '当前设备',
     pendingRemoveBadge: '待移除',
-    transportGdriveApi: 'Google Drive 直连 API (OAuth 2.0，脱离对话)',
-    modeGdriveApi: 'Google Drive 直连 API',
-    oauthTitle: 'Google Drive 直连授权 (OAuth 2.0)',
-    saveOAuth: '保存凭据',
-    importOAuthJson: '导入 credentials.json',
-    startOAuth: '浏览器授权登录',
-    logoutOAuth: '退出授权',
-    oauthGuideSummary: '如何获取一次性的 Google OAuth Client ID？（多台设备共用同一组）',
-    oauthGuideBody: '1. 在 Google Cloud Console 启用 Google Drive API；2. OAuth 同意屏幕选 External 并添加自己为测试用户；3. 创建凭据 → OAuth 客户端 ID → 应用类型选「桌面应用 (Desktop app)」，将 Client ID 与 Secret 填入上方并点击「浏览器授权登录」。',
   },
   en: {
     loadingSubtitle: 'Loading sync status...',
@@ -221,15 +212,6 @@ const I18N = {
     undoBtn: 'Undo',
     currentDeviceBadge: 'This Device',
     pendingRemoveBadge: 'Pending Removal',
-    transportGdriveApi: 'Direct Google Drive API (OAuth 2.0, Standalone)',
-    modeGdriveApi: 'Direct Google Drive API',
-    oauthTitle: 'Direct Google Drive OAuth 2.0',
-    saveOAuth: 'Save Credentials',
-    importOAuthJson: 'Import credentials.json',
-    startOAuth: 'Sign in with Google',
-    logoutOAuth: 'Sign Out',
-    oauthGuideSummary: 'How to create a one-time Google OAuth Client ID (shared across all devices)',
-    oauthGuideBody: '1. Enable Google Drive API in Google Cloud Console; 2. Set OAuth consent screen to External & add yourself as a Test User; 3. Create OAuth Client ID (Desktop app), paste Client ID & Secret above, and click Sign in with Google.',
   },
 };
 
@@ -251,9 +233,6 @@ const ROUTE_TO_ACTION = {
   '/api/cancel-device-removal': 'cancel_device_removal',
   '/api/auto-sync-tick': 'auto_sync_tick',
   '/api/sync-now': 'sync_now',
-  '/api/oauth-save-client': 'oauth_save_client',
-  '/api/oauth-start': 'oauth_start',
-  '/api/oauth-logout': 'oauth_logout',
   '/api/deps-check': 'deps_check',
   '/api/deps-install': 'deps_install',
   '/api/rollback': 'rollback',
@@ -359,9 +338,7 @@ function renderState(state) {
   badge.textContent = `${cfg.os || 'os'} · ${cfg.deviceName || cfg.deviceId || ''}`;
   badge.className = `badge ${cfg.syncEnabled ? 'ok' : 'muted'}`;
 
-  const modeLabel = cfg.transport === 'drive-folder'
-    ? t('modeDriveFolder')
-    : (cfg.transport === 'gdrive-api' ? t('modeGdriveApi') : t('modeGdriveCli'));
+  const modeLabel = cfg.transport === 'drive-folder' ? t('modeDriveFolder') : t('modeGdriveCli');
   document.getElementById('syncSubtitle').textContent = cfg.syncEnabled
     ? t('subtitleOn', modeLabel)
     : t('subtitleOff');
@@ -403,26 +380,10 @@ function renderState(state) {
   });
 
   const trSelect = document.getElementById('transportSelect');
-  trSelect.value = cfg.transport || 'gdrive-cli';
+  trSelect.value = cfg.transport === 'drive-folder' ? 'drive-folder' : 'gdrive-cli';
   document.getElementById('intervalInput').value = cfg.pullIntervalMinutes || 30;
   document.getElementById('driveFolderInput').value = cfg.driveFolderPath || '';
   document.getElementById('driveFolderRow').classList.toggle('hidden', trSelect.value !== 'drive-folder');
-  document.getElementById('gdriveApiPanel').classList.toggle('hidden', trSelect.value !== 'gdrive-api');
-
-  const oa = state.oauth || {};
-  const oaBadge = document.getElementById('oauthStatusBadge');
-  if (oa.authorized) {
-    oaBadge.textContent = lang === 'zh' ? '已授权' : 'Authorized';
-    oaBadge.className = 'badge ok';
-  } else if (oa.configured) {
-    oaBadge.textContent = lang === 'zh' ? '待登录授权' : 'Needs Sign-In';
-    oaBadge.className = 'badge warn';
-  } else {
-    oaBadge.textContent = lang === 'zh' ? '未配置' : 'Not Configured';
-    oaBadge.className = 'badge muted';
-  }
-  document.getElementById('oauthEmailText').textContent = oa.email ? `${oa.email}` : (oa.clientIdPreview || '');
-  document.getElementById('logoutOAuthBtn').classList.toggle('hidden', !oa.authorized);
 
   const alertTotal = (rec.pendingDeletions?.length || 0) + (rec.pendingConflicts?.length || 0);
   const recBadge = document.getElementById('reconcileBadge');
@@ -1127,134 +1088,6 @@ document.getElementById('masterToggle').addEventListener('change', async (e) => 
 
 document.getElementById('transportSelect').addEventListener('change', (e) => {
   document.getElementById('driveFolderRow').classList.toggle('hidden', e.target.value !== 'drive-folder');
-  document.getElementById('gdriveApiPanel').classList.toggle('hidden', e.target.value !== 'gdrive-api');
-});
-
-function setOAuthInlineMsg(html, type = 'warn') {
-  const el = document.getElementById('oauthInlineMsg');
-  if (!el) return;
-  if (!html) {
-    el.innerHTML = '';
-    return;
-  }
-  const cls = type === 'danger' ? 'danger' : (type === 'ok' ? 'ok' : '');
-  el.innerHTML = `<div class="alert-card ${cls}" style="margin-bottom:0;">${html}</div>`;
-}
-
-document.getElementById('saveOAuthBtn').addEventListener('click', async () => {
-  const clientId = document.getElementById('oauthClientIdInput').value.trim();
-  const clientSecret = document.getElementById('oauthClientSecretInput').value.trim();
-  if (!clientId) return showToast(activeLang() === 'zh' ? '请填写 Client ID' : 'Client ID required');
-  try {
-    const next = await api('/api/oauth-save-client', { clientId, clientSecret });
-    document.getElementById('oauthClientSecretInput').value = '';
-    setOAuthInlineMsg('');
-    renderState(next);
-    showToast(activeLang() === 'zh' ? 'OAuth 凭据已安全保存在本机' : 'OAuth credentials saved locally');
-  } catch (e) {
-    setOAuthInlineMsg(`<strong>${escapeHtml(e.message)}</strong>`, 'danger');
-    showToast(e.message);
-  }
-});
-
-let oauthPollTimer = null;
-async function triggerOAuthStart() {
-  const zh = activeLang() === 'zh';
-  const inputId = document.getElementById('oauthClientIdInput').value.trim();
-  const inputSecret = document.getElementById('oauthClientSecretInput').value.trim();
-
-  try {
-    if (inputId && (!currentState?.oauth?.configured || inputSecret)) {
-      const saved = await api('/api/oauth-save-client', { clientId: inputId, clientSecret: inputSecret });
-      document.getElementById('oauthClientSecretInput').value = '';
-      renderState(saved);
-    }
-
-    if (!currentState?.oauth?.configured && !inputId) {
-      const guide = document.getElementById('oauthGuideDetails');
-      if (guide) guide.open = true;
-      document.getElementById('oauthClientIdInput')?.focus();
-      setOAuthInlineMsg(
-        `<strong>${zh ? '请先提供一次性的 Google OAuth Client ID（无法跳过向 Google 注册应用直接登录）' : 'Please provide a one-time Google OAuth Client ID first'}</strong>
-         <div class="row-sub" style="margin-top:4px;">
-           ${zh
-             ? '① <a href="https://console.cloud.google.com/apis/credentials" target="_blank">打开 Google Cloud Console 创建桌面端 OAuth 凭据</a> 并下载 JSON，点击上方「导入 credentials.json」即可自动填入并直接拉起浏览器登录；<br/>② 或将传输模式改为「Google Drive 桌面端本地目录」（完全免填）。'
-             : '① <a href="https://console.cloud.google.com/apis/credentials" target="_blank">Create a Desktop OAuth client in Google Cloud Console</a>, download JSON, and click "Import credentials.json" above to auto-fill & launch login.<br/>② Or switch Transport Mode to Drive Folder (zero credentials needed).'}
-         </div>`,
-        'warn'
-      );
-      return;
-    }
-
-    const res = await api('/api/oauth-start', {});
-    setOAuthInlineMsg(
-      `<strong>${zh ? '请在打开的浏览器窗口中完成 Google 账号授权...' : 'Complete Google authorization in your browser...'}</strong>
-       ${res.authUrl ? `<div class="row-sub" style="margin-top:4px;word-break:break-all;"><a href="${escapeHtml(res.authUrl)}" target="_blank">${escapeHtml(res.authUrl)}</a></div>` : ''}`,
-      'ok'
-    );
-    clearInterval(oauthPollTimer);
-    let tries = 0;
-    oauthPollTimer = setInterval(async () => {
-      tries += 1;
-      try {
-        const st = await api('/api/state');
-        if (st.oauth?.authorized) {
-          clearInterval(oauthPollTimer);
-          setOAuthInlineMsg('');
-          renderState(st);
-          showToast(zh ? 'Google Drive 授权成功！' : 'Google Drive authorized!');
-        }
-      } catch {}
-      if (tries >= 90) clearInterval(oauthPollTimer);
-    }, 2000);
-  } catch (e) {
-    setOAuthInlineMsg(`<strong>${escapeHtml(e.message)}</strong>`, 'danger');
-    showToast(e.message);
-  }
-}
-
-document.getElementById('startOAuthBtn').addEventListener('click', triggerOAuthStart);
-
-document.getElementById('importOAuthJsonBtn').addEventListener('click', () => {
-  const inp = document.getElementById('oauthJsonFileInput');
-  if (inp) {
-    inp.value = '';
-    inp.click();
-  }
-});
-
-document.getElementById('oauthJsonFileInput').addEventListener('change', async (e) => {
-  const file = e.target.files?.[0];
-  if (!file) return;
-  const zh = activeLang() === 'zh';
-  try {
-    const parsed = JSON.parse(await file.text());
-    const cred = parsed.installed || parsed.web || parsed;
-    const cid = String(cred.client_id || cred.clientId || '').trim();
-    const csec = String(cred.client_secret || cred.clientSecret || '').trim();
-    if (!cid) {
-      throw new Error(zh ? '该 JSON 文件中未找到 client_id 字段' : 'client_id not found in selected JSON file');
-    }
-    document.getElementById('oauthClientIdInput').value = cid;
-    const saved = await api('/api/oauth-save-client', { clientId: cid, clientSecret: csec });
-    document.getElementById('oauthClientSecretInput').value = '';
-    renderState(saved);
-    showToast(zh ? '已导入凭据，正在拉起浏览器授权...' : 'Credentials imported, starting sign-in...');
-    await triggerOAuthStart();
-  } catch (err) {
-    setOAuthInlineMsg(`<strong>${escapeHtml(err.message)}</strong>`, 'danger');
-    showToast(err.message);
-  }
-});
-
-document.getElementById('logoutOAuthBtn').addEventListener('click', async () => {
-  try {
-    const next = await api('/api/oauth-logout', {});
-    renderState(next);
-    showToast(activeLang() === 'zh' ? '已退出 Google Drive 授权' : 'Signed out');
-  } catch (e) {
-    showToast(e.message);
-  }
 });
 
 document.getElementById('saveTransportBtn').addEventListener('click', async () => {
@@ -1286,7 +1119,7 @@ document.getElementById('syncNowBtn').addEventListener('click', async () => {
       return;
     }
 
-    if (res.started && (res.mode === 'gdrive-api' || res.mode === 'drive-folder')) {
+    if (res.started && res.mode === 'drive-folder') {
       renderProgressCard(res.progress);
       startProgressPolling();
       showToast(zh ? '已开始后台双向同步' : 'Started background sync');
@@ -1298,9 +1131,9 @@ document.getElementById('syncNowBtn').addEventListener('click', async () => {
         `<div class="card-head" style="align-items:center;">
           <div style="min-width:0;flex:1;">
             <strong>${zh ? '当前为「官方 gdrive 插件」模式，已禁止自动新建同步会话' : 'Auto-creating sync conversations is disabled in gdrive-cli mode'}</strong>
-            <div class="row-sub" style="margin-top:4px;">${zh ? '请在「总览与开关 → Google Drive 传输与频率」中切换为「Google Drive 直连 API」或「Google Drive 桌面端本地目录」，即可纯后台运行并显示实时进度条，完全无需会话。' : 'Switch Transport Mode to Direct Google Drive API or Drive Folder below for pure background sync with live progress bar and zero conversations.'}</div>
+            <div class="row-sub" style="margin-top:4px;">${zh ? '如需点击按钮纯后台无会话一键同步并查看实时进度条，请在下方「Google Drive 传输与频率」中切换为「Google Drive 桌面端本地目录」（完全免配置 OAuth）。使用官方 gdrive 插件时请直接在当前对话里让 Agent 同步。' : 'Switch Transport Mode below to Google Drive Desktop folder for zero-OAuth background sync with live progress bar, or ask the Agent in chat when using the official gdrive plugin.'}</div>
           </div>
-          <button id="goToTransportBtn" class="btn primary">${zh ? '去设置直连模式' : 'Configure Direct Sync'}</button>
+          <button id="goToTransportBtn" class="btn primary">${zh ? '去设置同步目录' : 'Configure Drive Folder'}</button>
         </div>`
       );
       document.getElementById('goToTransportBtn')?.addEventListener('click', () => {

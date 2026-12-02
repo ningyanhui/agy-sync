@@ -89,9 +89,8 @@
             <label>
               <span data-i18n="transportModeLabel">传输模式</span>
               <select id="transportSelect">
-                <option value="gdrive-cli" data-i18n="transportGdriveCli">官方 gdrive 插件账号 (依赖对话)</option>
-                <option value="gdrive-api" data-i18n="transportGdriveApi">Google Drive 直连 API (OAuth 2.0，脱离对话)</option>
-                <option value="drive-folder" data-i18n="transportDriveFolder">Google Drive 桌面端本地目录</option>
+                <option value="gdrive-cli" data-i18n="transportGdriveCli">官方 gdrive 插件账号 (对话内同步)</option>
+                <option value="drive-folder" data-i18n="transportDriveFolder">Google Drive 桌面端本地目录 (纯后台免授权)</option>
               </select>
             </label>
             <label>
@@ -102,40 +101,6 @@
               <span data-i18n="driveFolderLabel">Google Drive 本地同步目录路径</span>
               <input type="text" id="driveFolderInput" data-i18n-placeholder="driveFolderPh" placeholder="例如 G:\My Drive 或 ~/Library/CloudStorage/GoogleDrive-..." />
             </label>
-          </div>
-
-          <div id="gdriveApiPanel" class="hidden" style="margin-top:12px; padding-top:12px; border-top:1px solid var(--sync-border);">
-            <div class="card-head" style="margin-bottom:8px;">
-              <div>
-                <strong data-i18n="oauthTitle">Google Drive 直连授权 (OAuth 2.0)</strong>
-                <span id="oauthStatusBadge" class="badge muted" style="margin-left:6px;">未配置</span>
-              </div>
-              <span id="oauthEmailText" class="row-sub"></span>
-            </div>
-            <div class="form-grid">
-              <label>
-                <span>Client ID</span>
-                <input type="text" id="oauthClientIdInput" placeholder="xxx.apps.googleusercontent.com" />
-              </label>
-              <label>
-                <span>Client Secret (Desktop App)</span>
-                <input type="password" id="oauthClientSecretInput" placeholder="GOCSPX-... (可选/已保存则留空)" />
-              </label>
-            </div>
-            <div class="btn-group" style="margin-top:10px;">
-              <button id="saveOAuthBtn" class="btn" data-i18n="saveOAuth">保存凭据</button>
-              <button id="importOAuthJsonBtn" class="btn" data-i18n="importOAuthJson">导入 credentials.json</button>
-              <input type="file" id="oauthJsonFileInput" accept=".json,application/json" class="hidden" />
-              <button id="startOAuthBtn" class="btn primary" data-i18n="startOAuth">浏览器授权登录</button>
-              <button id="logoutOAuthBtn" class="btn hidden" data-i18n="logoutOAuth">退出授权</button>
-            </div>
-            <div id="oauthInlineMsg" style="margin-top:8px;"></div>
-            <details id="oauthGuideDetails" style="margin-top:8px;">
-              <summary class="hint" style="cursor:pointer;" data-i18n="oauthGuideSummary">如何获取一次性的 Google OAuth Client ID？（多台设备共用同一组）</summary>
-              <div class="row-sub" style="margin-top:4px;" data-i18n="oauthGuideBody">
-                1. 在 Google Cloud Console 启用 Google Drive API；2. OAuth 同意屏幕选 External 并添加自己为测试用户；3. 创建凭据 → OAuth 客户端 ID → 应用类型选「桌面应用 (Desktop app)」，将 Client ID 与 Secret 填入上方并点击「浏览器授权登录」。
-              </div>
-            </details>
           </div>
 
           <div class="card-actions">

@@ -101,6 +101,8 @@ def load_sync_config(paths: SyncPaths) -> dict[str, Any]:
             merged[k] = v
     if not merged.get("deviceId"):
         merged["deviceId"] = _default_device_id(merged.get("os") or current_os_name())
+    if merged.get("transport") == "gdrive-api":
+        merged["transport"] = "gdrive-cli"
     return merged
 
 

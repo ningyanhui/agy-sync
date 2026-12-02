@@ -15,7 +15,6 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 from agy_sync.config_store import load_sync_config, utc_now_iso  # noqa: E402
-from agy_sync.gdrive_api import oauth_status  # noqa: E402
 from agy_sync.paths import SyncPaths  # noqa: E402
 from agy_sync.progress import read_progress, update_progress  # noqa: E402
 from agy_sync.secrets_filter import is_excluded  # noqa: E402
@@ -78,9 +77,7 @@ def evaluate_session_start(paths: SyncPaths | None = None) -> dict[str, Any]:
 
     transport = str(cfg.get("transport") or "gdrive-cli")
     drive_folder = str(cfg.get("driveFolderPath") or "").strip()
-    bg_ready = (transport == "gdrive-api" and bool(oauth_status(paths).get("authorized"))) or (
-        transport == "drive-folder" and bool(drive_folder)
-    )
+    bg_ready = transport == "drive-folder" and bool(drive_folder)
     if bg_ready:
         if not read_progress(paths).get("running"):
             update_progress(
