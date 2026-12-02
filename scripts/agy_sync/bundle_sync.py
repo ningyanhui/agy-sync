@@ -37,6 +37,7 @@ from .reconcile import (
     reconcile_inventory,
 )
 from .secrets_filter import is_excluded
+from .secrets_sync import SECRETS_BUNDLE_FILENAME, apply_secrets_bundle, build_secrets_bundle
 from .snapshots import create_snapshot
 
 
@@ -382,6 +383,31 @@ def prepare_push(
         }
 
     # Tombstones & merged_items_manifest already computed before packing config-bundle.tar.gz
+    prev_secrets_bundle = paths.staging_pull_dir / SECRETS_BUNDLE_FILENAME
+    if not prev_secrets_bundle.exists() and sync_config.get("transport") == "drive-folder" and sync_config.get("driveFolderPath"):
+        cand_sb = (
+            Path(sync_config["driveFolderPath"]).expanduser()
+            / (sync_config.get("driveRootName") or "AntigravitySync")
+            / SECRETS_BUNDLE_FILENAME
+        )
+        if cand_sb.exists():
+            prev_secrets_bundle = cand_sb
+
+    secrets_res = build_secrets_bundle(
+        paths,
+        sync_config,
+        staging / SECRETS_BUNDLE_FILENAME,
+        prev_remote_bundle=prev_secrets_bundle if prev_secrets_bundle.exists() else None,
+    )
+    if secrets_res.get("included"):
+        artifacts.append({"remotePath": SECRETS_BUNDLE_FILENAME, "localPath": str(staging / SECRETS_BUNDLE_FILENAME)})
+        secrets_index: dict[str, Any] = {
+            "encrypted": bool(secrets_res.get("encrypted", False)),
+            "fileIds": secrets_res.get("fileIds", []),
+            "envNames": secrets_res.get("envNames", []),
+        }
+    else:
+        secrets_index = existing_remote.get("secretsIndex") if isinstance(existing_remote.get("secretsIndex"), dict) else {}
 
     meta_obj = {
         "schemaVersion": 2,
@@ -391,6 +417,7 @@ def prepare_push(
         "itemsManifest": merged_items_manifest,
         "tombstones": tombstones,
         "dependenciesManifest": deps_manifest,
+        "secretsIndex": secrets_index,
     }
     meta_path = staging / "sync-meta.json"
     meta_path.write_text(json.dumps(meta_obj, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -534,6 +561,13 @@ def plan_pull(
             else:
                 skipped_unmatched_projects.add(pid)
 
+    bundles_to_dl = ["config-bundle.tar.gz", "memories-bundle.tar.gz"]
+    sec_idx = meta.get("secretsIndex") or {}
+    if (sync_config.get("modules") or {}).get("secrets", False) and (
+        sec_idx.get("fileIds") or sec_idx.get("envNames")
+    ):
+        bundles_to_dl.append(SECRETS_BUNDLE_FILENAME)
+
     return {
         "ok": True,
         "latestDeviceId": meta.get("latestDeviceId"),
@@ -541,7 +575,7 @@ def plan_pull(
         "sharedProjects": sorted(shared_cids | (set(local_projects.keys()) & set(shared_cids))),
         "skippedRemoteOnlyProjects": sorted(skipped_unmatched_projects),
         "skippedExcludedProjects": sorted(skipped_excluded_projects),
-        "bundlesToDownload": ["config-bundle.tar.gz", "memories-bundle.tar.gz"],
+        "bundlesToDownload": bundles_to_dl,
         "conversationsToDownload": sorted(conv_downloads),
         "dependenciesAudit": check_dependencies(paths, manifest=meta.get("dependenciesManifest")),
     }
@@ -716,6 +750,12 @@ def apply_pull(
         sync_config["knownSyncedItems"] = known
         save_sync_config(paths, sync_config)
 
+    secrets_apply_res: dict[str, Any] | None = None
+    secrets_bundle_path = pull_dir / SECRETS_BUNDLE_FILENAME
+    if modules.get("secrets", False) and secrets_bundle_path.exists():
+        secrets_apply_res = apply_secrets_bundle(paths, sync_config, secrets_bundle_path, dry_run=dry_run)
+        sync_config = load_sync_config(paths)
+
     reconciliation = reconcile_inventory(paths, sync_config, remote_meta=meta)
 
     return {
@@ -728,4 +768,5 @@ def apply_pull(
         "conversations": conv_results,
         "dependencies": dep_result,
         "reconciliation": reconciliation,
+        "secrets": secrets_apply_res,
     }

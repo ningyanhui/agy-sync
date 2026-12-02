@@ -19,6 +19,7 @@ DEFAULT_MODULES: dict[str, bool] = {
     "memories": True,
     "conversations": True,
     "globalConversations": True,
+    "secrets": False,
 }
 
 
@@ -62,6 +63,7 @@ def default_sync_config(os_name: str | None = None) -> dict[str, Any]:
         "dismissedTombstones": {},
         "pendingRemoteDeletes": {},
         "pendingDeviceRemovals": [],
+        "secrets": {"allowedFiles": [], "allowedEnvVars": [], "customFiles": []},
     }
 
 
@@ -97,6 +99,12 @@ def load_sync_config(paths: SyncPaths) -> dict[str, Any]:
             }
         elif k == "pendingDeviceRemovals" and isinstance(v, list):
             merged["pendingDeviceRemovals"] = sorted({str(x) for x in v if x})
+        elif k == "secrets" and isinstance(v, dict):
+            sec = {"allowedFiles": [], "allowedEnvVars": [], "customFiles": []}
+            for sk in sec:
+                if isinstance(v.get(sk), list):
+                    sec[sk] = sorted({str(x).strip() for x in v[sk] if str(x).strip()})
+            merged["secrets"] = sec
         else:
             merged[k] = v
     if not merged.get("deviceId"):

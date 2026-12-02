@@ -25,7 +25,8 @@
   1. **Overview**: Master sync switch, **Sync Now** button, transport settings, and 6 module toggles.
   2. **Skills & Plugins**: Auto-separated **Plugins**, **Rules**, and **Skills** cards with per-item & batch switches (`Synced` vs `Local Only`), plus pending remote deletion confirmations.
   3. **Projects**: Discovers Git repositories (including nested sub-repos), shows remote-only repos on other devices, binds non-Git folders across OSes, and lets you exclude individual projects.
-  4. **Deps & Rollback**: Audits runtimes, auto-installs missing dependencies, and restores any pre-sync snapshot in 1 click.
+  4. **Secrets & Env** *(Opt-in, Off by Default)*: Explicitly check `.env`, `*.local.json`, plugin configs (`agy-powertools/ai-providers.json`), and cross-OS user env vars (Windows `HKCU\Environment` ↔ macOS `~/.zshrc`), with optional PBKDF2+HMAC encryption.
+  5. **Deps & Rollback**: Audits runtimes, auto-installs missing dependencies, and restores any pre-sync snapshot in 1 click.
 - **Conditional Conversation Sync**: Uses SQLite online backup to export conversations + `brain/` artifacts. Project conversations sync **only when both devices have the project** (matched via normalized Git remote URL or manual alias). Global (`outside-of-project`) conversations sync by default and can be toggled off.
 - **Cross-OS Dependency Auto-Provisioning**: Rewrites Windows ↔ macOS paths in custom plugin configs, installs only missing `npm` / Python `.venv` / `uv tool` dependencies, and surfaces `<plugin-card>` prompts for missing Marketplace plugins.
 - **Security & Conflict Protection**:

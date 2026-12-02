@@ -2,6 +2,14 @@
 
 All notable changes to `agy-sync` are documented in this file.
 
+## [1.5.0] - 2026-12-02
+
+### Added
+- **Opt-In Secrets & Cross-OS Env Var Sync (`modules.secrets`, default OFF)**:
+  - New **Secrets & Env** tab in the Control Panel to explicitly opt in `.env`, `*.local.json`, plugin data configs (e.g. `agy-powertools/ai-providers.json`), custom home files, and user environment variables (`ARK_API_KEY`, `DASHSCOPE_API_KEY`, etc.).
+  - Optional pure-stdlib **PBKDF2-SHA256 + HMAC-SHA256** authenticated encryption (`secrets-bundle.json`) with per-device local passphrase storage (`secrets-passphrase.local.json`).
+  - Cross-OS env var persistence: writes to `HKCU\Environment` on Windows and an idempotent managed block in `~/.zshrc` (plus `~/.bashrc` if present) on macOS/Linux.
+
 ## [1.4.0] - 2026-12-02
 
 ### Removed

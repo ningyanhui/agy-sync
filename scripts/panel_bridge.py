@@ -32,6 +32,15 @@ from agy_sync.reconcile import (  # noqa: E402
     resolve_remote_deletion,
     toggle_item_exclusion,
 )
+from agy_sync.secrets_sync import (  # noqa: E402
+    add_custom_secret_env,
+    add_custom_secret_file,
+    build_secrets_view,
+    remove_custom_secret_file,
+    save_secrets_passphrase,
+    toggle_secret_env,
+    toggle_secret_file,
+)
 from agy_sync.snapshots import list_snapshots, rollback_snapshot  # noqa: E402
 
 
@@ -48,6 +57,7 @@ def _build_state(paths: SyncPaths) -> dict[str, Any]:
         "progress": read_progress(paths),
         "devices": list_connected_devices(paths, cfg),
         "reconciliation": reconciliation,
+        "secretsView": build_secrets_view(paths, cfg),
         "projects": status.get("localProjects", []),
         "projectsView": build_projects_view(paths, cfg),
         "dependencies": deps,
@@ -375,6 +385,46 @@ def dispatch(action: str, args: dict[str, Any], paths: SyncPaths | None = None) 
             "mode": "gdrive-cli",
             "progress": cur_prog,
         }
+
+    if action == "toggle_secret_file":
+        res = toggle_secret_file(paths, cfg, str(args.get("fileId") or ""), bool(args.get("allowed", False)))
+        state = _build_state(paths)
+        state["actionResult"] = res
+        return state
+
+    if action == "toggle_secret_env":
+        res = toggle_secret_env(paths, cfg, str(args.get("name") or ""), bool(args.get("allowed", False)))
+        state = _build_state(paths)
+        state["actionResult"] = res
+        return state
+
+    if action == "add_secret_file":
+        res = add_custom_secret_file(paths, cfg, str(args.get("path") or ""))
+        if not res.get("ok"):
+            return res
+        state = _build_state(paths)
+        state["actionResult"] = res
+        return state
+
+    if action == "remove_secret_file":
+        res = remove_custom_secret_file(paths, cfg, str(args.get("fileId") or ""))
+        state = _build_state(paths)
+        state["actionResult"] = res
+        return state
+
+    if action == "add_secret_env":
+        res = add_custom_secret_env(paths, cfg, str(args.get("name") or ""))
+        if not res.get("ok"):
+            return res
+        state = _build_state(paths)
+        state["actionResult"] = res
+        return state
+
+    if action == "set_secrets_passphrase":
+        res = save_secrets_passphrase(paths, str(args.get("passphrase") or ""))
+        state = _build_state(paths)
+        state["actionResult"] = res
+        return state
 
     if action == "deps_check":
         return {"ok": True, "dependencies": check_dependencies(paths)}

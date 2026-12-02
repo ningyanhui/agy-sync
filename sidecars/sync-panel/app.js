@@ -77,7 +77,26 @@ const I18N = {
       memories: ['MemPalace 记忆库', '~/.mempalace/ 跨设备记忆（排除锁文件）'],
       conversations: ['共有项目历史对话与产物', '仅当两端设备都存在该项目时才同步（按 Git remote 或绑定匹配）'],
       globalConversations: ['无项目全局对话', '不绑定工作区的通用对话（outside-of-project）'],
+      secrets: ['API Key 与环境变量（默认关闭）', '按勾选同步 .env、*.local.json、ai-providers.json 与跨系统环境变量（可选口令加密）'],
     },
+    tabSecrets: '密钥与环境变量',
+    secretsTitle: 'API Key 与环境变量同步',
+    secretsHint: '默认关闭；仅显式勾选的文件与环境变量会参与同步。可设置同步口令（PBKDF2+HMAC 加密后上传，每台电脑输入一次保存在本机）。',
+    secretsEnableLabel: '启用密钥同步',
+    secretsPassphraseLabel: '可选同步口令（留空则直接随私人 Google Drive 同步；设置后多台设备需填写相同口令）',
+    secretsPassphrasePh: '输入同步口令以启用端到端加密...',
+    savePassphraseBtn: '保存口令',
+    clearPassphraseBtn: '清除口令',
+    skillSecretsTitle: 'Skill / 配置本地密钥文件',
+    skillSecretsHint: '自动扫描 .env、*.local.json 等文件（仅展示键名，绝不回显密钥值）。',
+    pluginSecretsTitle: '插件数据与自定义密钥文件',
+    pluginSecretsHint: '包含如 agy-powertools/ai-providers.json 等插件配置，也可手动添加主目录下的其他文件。',
+    customSecretPathPh: '输入主目录下的文件路径 (如 plugin_data/agy-powertools/ai-providers.json 或绝对路径)',
+    addSecretFileBtn: '添加文件',
+    envSecretsTitle: '跨系统用户环境变量',
+    envSecretsHint: 'Windows 写入当前用户环境变量（HKCU\\Environment），macOS 自动写入 ~/.zshrc 托管区块。',
+    customEnvNamePh: '输入环境变量名 (如 ARK_API_KEY)',
+    addSecretEnvBtn: '添加变量',
     status: {
       synced: ['已同步', 'ok'],
       local_only: ['仅本机', 'muted'],
@@ -184,7 +203,26 @@ const I18N = {
       memories: ['MemPalace Memories', '~/.mempalace/ cross-device memories (locks excluded)'],
       conversations: ['Shared-Project Conversations', 'Synced ONLY when both devices have the project (Git remote or manual binding)'],
       globalConversations: ['Global Conversations', 'Workspace-free conversations (outside-of-project)'],
+      secrets: ['API Keys & Env Vars (Off by Default)', 'Opt-in sync for .env, *.local.json, ai-providers.json & cross-OS env vars (optional passphrase)'],
     },
+    tabSecrets: 'Secrets & Env',
+    secretsTitle: 'API Keys & Environment Variables Sync',
+    secretsHint: 'Disabled by default; only explicitly checked files and env vars sync. Optionally set a passphrase for PBKDF2+HMAC encryption.',
+    secretsEnableLabel: 'Enable Secrets Sync',
+    secretsPassphraseLabel: 'Optional Sync Passphrase (leave empty for private Drive sync, or set same passphrase on all devices)',
+    secretsPassphrasePh: 'Enter sync passphrase for encrypted bundle...',
+    savePassphraseBtn: 'Save Passphrase',
+    clearPassphraseBtn: 'Clear Passphrase',
+    skillSecretsTitle: 'Skill & Config Secret Files',
+    skillSecretsHint: 'Auto-discovers .env and *.local.json files (key names only; secret values are never displayed).',
+    pluginSecretsTitle: 'Plugin Data & Custom Secret Files',
+    pluginSecretsHint: 'Includes plugin configs like agy-powertools/ai-providers.json plus custom home paths.',
+    customSecretPathPh: 'File path under home (e.g. plugin_data/agy-powertools/ai-providers.json or full path)',
+    addSecretFileBtn: 'Add File',
+    envSecretsTitle: 'Cross-OS User Environment Variables',
+    envSecretsHint: 'Writes to HKCU\\Environment on Windows and managed ~/.zshrc block on macOS.',
+    customEnvNamePh: 'Env var name (e.g. ARK_API_KEY)',
+    addSecretEnvBtn: 'Add Env Var',
     status: {
       synced: ['Synced', 'ok'],
       local_only: ['Local Only', 'muted'],
@@ -232,6 +270,12 @@ const ROUTE_TO_ACTION = {
   '/api/remove-device': 'remove_device',
   '/api/cancel-device-removal': 'cancel_device_removal',
   '/api/auto-sync-tick': 'auto_sync_tick',
+  '/api/toggle-secret-file': 'toggle_secret_file',
+  '/api/toggle-secret-env': 'toggle_secret_env',
+  '/api/add-secret-file': 'add_secret_file',
+  '/api/remove-secret-file': 'remove_secret_file',
+  '/api/add-secret-env': 'add_secret_env',
+  '/api/set-secrets-passphrase': 'set_secrets_passphrase',
   '/api/sync-now': 'sync_now',
   '/api/deps-check': 'deps_check',
   '/api/deps-install': 'deps_install',
@@ -350,9 +394,10 @@ function renderState(state) {
 
   const modBox = document.getElementById('moduleSwitches');
   const mods = cfg.modules || {};
-  const modKeys = ['config', 'plugins', 'agentsSkills', 'memories', 'conversations', 'globalConversations'];
+  const modKeys = ['config', 'plugins', 'agentsSkills', 'memories', 'conversations', 'globalConversations', 'secrets'];
   modBox.innerHTML = modKeys.map((mk) => {
     const [title, desc] = dict.modules[mk] || [mk, ''];
+    const checked = mk === 'secrets' ? Boolean(mods[mk]) : mods[mk] !== false;
     return `
       <div class="row-item">
         <div class="row-main">
@@ -360,7 +405,7 @@ function renderState(state) {
           <div class="row-sub">${escapeHtml(desc)}</div>
         </div>
         <label class="switch-wrap">
-          <input type="checkbox" data-module="${mk}" ${mods[mk] !== false ? 'checked' : ''} />
+          <input type="checkbox" data-module="${mk}" ${checked ? 'checked' : ''} />
           <span class="slider"></span>
         </label>
       </div>
@@ -397,7 +442,142 @@ function renderState(state) {
   renderDevices(state);
   renderReconcile(rec);
   renderProjects(state);
+  renderSecrets(state);
   renderDepsAndSnapshots(state.dependencies || {}, state.snapshots || []);
+}
+
+function renderSecrets(state) {
+  const sv = state.secretsView || { skillFiles: [], pluginFiles: [], envVars: [], enabled: false, hasPassphrase: false, remoteEncrypted: false, allowedCount: 0 };
+  const zh = activeLang() === 'zh';
+
+  const badge = document.getElementById('secretsBadge');
+  if (badge) {
+    const cnt = sv.allowedCount || 0;
+    badge.textContent = String(cnt);
+    badge.classList.toggle('hidden', !sv.enabled && cnt === 0);
+  }
+
+  const toggle = document.getElementById('secretsModuleToggle');
+  if (toggle) toggle.checked = Boolean(sv.enabled);
+
+  const encBadge = document.getElementById('secretsEncBadge');
+  if (encBadge) {
+    if (sv.hasPassphrase) {
+      encBadge.textContent = zh ? '已设口令 (PBKDF2 加密)' : 'Passphrase Set (Encrypted)';
+      encBadge.className = 'badge ok';
+    } else if (sv.remoteEncrypted) {
+      encBadge.textContent = zh ? '云端已加密 · 需输入口令' : 'Remote Encrypted · Needs Passphrase';
+      encBadge.className = 'badge warn';
+    } else {
+      encBadge.textContent = zh ? '未设口令 (直接同步)' : 'No Passphrase';
+      encBadge.className = 'badge muted';
+    }
+  }
+
+  const renderFileRows = (items, listId, badgeId) => {
+    const el = document.getElementById(listId);
+    const bEl = document.getElementById(badgeId);
+    if (!el || !bEl) return;
+    const allowedCnt = items.filter((x) => x.allowed).length;
+    bEl.textContent = `${allowedCnt} / ${items.length}`;
+    el.innerHTML = !items.length
+      ? `<div class="empty-box">${escapeHtml(t('noMatch'))}</div>`
+      : items.map((it) => {
+          const keysSub = it.keyNames?.length ? ` · keys: ${it.keyNames.join(', ')}` : '';
+          const statusBadge = it.exists
+            ? `<span class="badge ok">${zh ? '本机存在' : 'Local'}</span>`
+            : `<span class="badge warn">${zh ? '仅云端' : 'Cloud Only'}</span>`;
+          const rmBtn = it.custom
+            ? `<button class="btn sm danger-outline" data-rm-secret-file="${escapeHtml(it.fileId)}">×</button>`
+            : '';
+          return `
+            <div class="row-item">
+              <div class="row-main">
+                <div class="row-title">
+                  <span>${escapeHtml(it.fileId)}</span>
+                  ${statusBadge}
+                  ${it.inRemote ? `<span class="badge muted">${zh ? '已上云' : 'In Cloud'}</span>` : ''}
+                </div>
+                <div class="row-sub">${escapeHtml(it.localPath || it.fileId)}${escapeHtml(keysSub)}</div>
+              </div>
+              <div class="row-actions">
+                ${rmBtn}
+                <label class="switch-wrap">
+                  <span class="switch-label">${escapeHtml(it.allowed ? t('participateSync') : t('localOnlySwitch'))}</span>
+                  <input type="checkbox" data-secret-file-toggle="${escapeHtml(it.fileId)}" ${it.allowed ? 'checked' : ''} />
+                  <span class="slider"></span>
+                </label>
+              </div>
+            </div>
+          `;
+        }).join('');
+
+    el.querySelectorAll('input[data-secret-file-toggle]').forEach((inp) => {
+      inp.addEventListener('change', async () => {
+        try {
+          const next = await api('/api/toggle-secret-file', { fileId: inp.dataset.secretFileToggle, allowed: inp.checked });
+          renderState(next);
+          showToast(inp.checked ? t('participateSync') : t('localOnlySwitch'));
+        } catch (e) {
+          showToast(e.message);
+        }
+      });
+    });
+
+    el.querySelectorAll('button[data-rm-secret-file]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        try {
+          const next = await api('/api/remove-secret-file', { fileId: btn.dataset.rmSecretFile });
+          renderState(next);
+        } catch (e) {
+          showToast(e.message);
+        }
+      });
+    });
+  };
+
+  renderFileRows(sv.skillFiles || [], 'skillSecretsList', 'skillSecretsCountBadge');
+  renderFileRows(sv.pluginFiles || [], 'pluginSecretsList', 'pluginSecretsCountBadge');
+
+  const envEl = document.getElementById('envSecretsList');
+  const envBadge = document.getElementById('envSecretsCountBadge');
+  if (envEl && envBadge) {
+    const envs = sv.envVars || [];
+    const allowedCnt = envs.filter((x) => x.allowed).length;
+    envBadge.textContent = `${allowedCnt} / ${envs.length}`;
+    envEl.innerHTML = !envs.length
+      ? `<div class="empty-box">${escapeHtml(t('noMatch'))}</div>`
+      : envs.map((ev) => `
+          <div class="row-item">
+            <div class="row-main">
+              <div class="row-title">
+                <span>${escapeHtml(ev.name)}</span>
+                ${ev.hasLocalValue
+                  ? `<span class="badge ok">${zh ? `本机已配置 (${ev.valueLength} 字符)` : `Configured (${ev.valueLength} chars)`}</span>`
+                  : `<span class="badge muted">${zh ? '本机未配置' : 'Not Set Locally'}</span>`}
+                ${ev.inRemote ? `<span class="badge muted">${zh ? '已上云' : 'In Cloud'}</span>` : ''}
+              </div>
+            </div>
+            <label class="switch-wrap">
+              <span class="switch-label">${escapeHtml(ev.allowed ? t('participateSync') : t('localOnlySwitch'))}</span>
+              <input type="checkbox" data-secret-env-toggle="${escapeHtml(ev.name)}" ${ev.allowed ? 'checked' : ''} />
+              <span class="slider"></span>
+            </label>
+          </div>
+        `).join('');
+
+    envEl.querySelectorAll('input[data-secret-env-toggle]').forEach((inp) => {
+      inp.addEventListener('change', async () => {
+        try {
+          const next = await api('/api/toggle-secret-env', { name: inp.dataset.secretEnvToggle, allowed: inp.checked });
+          renderState(next);
+          showToast(inp.checked ? t('participateSync') : t('localOnlySwitch'));
+        } catch (e) {
+          showToast(e.message);
+        }
+      });
+    });
+  }
 }
 
 function closeModal() {
@@ -1150,6 +1330,68 @@ document.getElementById('syncNowBtn').addEventListener('click', async () => {
 });
 
 document.getElementById('refreshBtn').addEventListener('click', loadAll);
+
+document.getElementById('secretsModuleToggle')?.addEventListener('change', async (e) => {
+  try {
+    const next = await api('/api/configure', { modules: { secrets: e.target.checked } });
+    renderState(next);
+    showToast(activeLang() === 'zh' ? '已更新密钥同步开关' : 'Updated secrets sync toggle');
+  } catch (err) {
+    showToast(err.message);
+  }
+});
+
+document.getElementById('savePassphraseBtn')?.addEventListener('click', async () => {
+  const val = document.getElementById('secretsPassphraseInput').value;
+  if (!val) return showToast(activeLang() === 'zh' ? '请输入同步口令' : 'Passphrase required');
+  try {
+    const next = await api('/api/set-secrets-passphrase', { passphrase: val });
+    document.getElementById('secretsPassphraseInput').value = '';
+    renderState(next);
+    showToast(activeLang() === 'zh' ? '同步口令已保存在本机' : 'Passphrase saved locally');
+  } catch (err) {
+    showToast(err.message);
+  }
+});
+
+document.getElementById('clearPassphraseBtn')?.addEventListener('click', async () => {
+  try {
+    const next = await api('/api/set-secrets-passphrase', { passphrase: '' });
+    document.getElementById('secretsPassphraseInput').value = '';
+    renderState(next);
+    showToast(activeLang() === 'zh' ? '已清除同步口令' : 'Passphrase cleared');
+  } catch (err) {
+    showToast(err.message);
+  }
+});
+
+document.getElementById('addSecretFileBtn')?.addEventListener('click', async () => {
+  const inp = document.getElementById('customSecretPathInput');
+  const p = inp.value.trim();
+  if (!p) return showToast(activeLang() === 'zh' ? '请输入文件路径' : 'Path required');
+  try {
+    const next = await api('/api/add-secret-file', { path: p });
+    inp.value = '';
+    renderState(next);
+    showToast(activeLang() === 'zh' ? '已加入同步白名单' : 'Added to sync allowlist');
+  } catch (err) {
+    showToast(err.message);
+  }
+});
+
+document.getElementById('addSecretEnvBtn')?.addEventListener('click', async () => {
+  const inp = document.getElementById('customEnvNameInput');
+  const name = inp.value.trim();
+  if (!name) return showToast(activeLang() === 'zh' ? '请输入变量名' : 'Env name required');
+  try {
+    const next = await api('/api/add-secret-env', { name });
+    inp.value = '';
+    renderState(next);
+    showToast(activeLang() === 'zh' ? '已添加环境变量' : 'Added environment variable');
+  } catch (err) {
+    showToast(err.message);
+  }
+});
 document.getElementById('itemSearch').addEventListener('input', () => currentState && renderReconcile(currentState.reconciliation));
 
 document.querySelectorAll('button[data-collapse-target]').forEach((btn) => {

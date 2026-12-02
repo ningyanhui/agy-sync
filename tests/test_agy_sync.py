@@ -712,5 +712,124 @@ class TestAgySync(unittest.TestCase):
             self.assertIsNone(done_prog["error"])
 
 
+    def test_secrets_and_env_sync_encrypted_and_plain(self) -> None:
+        from agy_sync.secrets_sync import (
+            SECRETS_BUNDLE_FILENAME,
+            apply_secrets_bundle,
+            build_secrets_bundle,
+            build_secrets_view,
+            save_secrets_passphrase,
+            toggle_secret_env,
+            toggle_secret_file,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            win_paths = SyncPaths.discover(home_dir=root / "win_home")
+            mac_paths = SyncPaths.discover(home_dir=root / "mac_home")
+
+            # Populate .env, config.local.json, and plugin_data/agy-powertools/ai-providers.json on Windows
+            env_file = win_paths.agents_dir / "skills" / "anysearch-skill-3.1.1" / ".env"
+            env_file.parent.mkdir(parents=True)
+            env_file.write_text("ANYSEARCH_API_KEY=sk-any-secret-999\n", encoding="utf-8")
+
+            loc_json = win_paths.agents_dir / "skills" / "cyberdata" / "config.local.json"
+            loc_json.parent.mkdir(parents=True)
+            loc_json.write_text('{"username":"alice","password":"pw-secret"}\n', encoding="utf-8")
+
+            prov_json = win_paths.antigravity_dir / "plugin_data" / "agy-powertools" / "ai-providers.json"
+            prov_json.parent.mkdir(parents=True)
+            prov_json.write_text('{"providers":{"ark":{"apiKey":"ark-123"}}}\n', encoding="utf-8")
+
+            win_cfg = load_sync_config(win_paths)
+            self.assertFalse(win_cfg["modules"]["secrets"])
+
+            # 1. Default OFF: must NOT include secrets-bundle.json even if files exist
+            bundle_path = root / SECRETS_BUNDLE_FILENAME
+            res_off = build_secrets_bundle(
+                win_paths, win_cfg, bundle_path, env_override={"ARK_API_KEY": "ark-env-secret"}
+            )
+            self.assertFalse(res_off["included"])
+            self.assertFalse(bundle_path.exists())
+
+            # 2. View discovery lists candidates without exposing secret values
+            view = build_secrets_view(win_paths, win_cfg, env_override={"ARK_API_KEY": "ark-env-secret"})
+            view_str = json.dumps(view, ensure_ascii=False)
+            self.assertNotIn("sk-any-secret-999", view_str)
+            self.assertNotIn("ark-env-secret", view_str)
+            self.assertTrue(any(f["fileId"] == "agents/skills/anysearch-skill-3.1.1/.env" for f in view["skillFiles"]))
+            self.assertTrue(any(f["fileId"] == "plugin_data/agy-powertools/ai-providers.json" for f in view["pluginFiles"]))
+            self.assertTrue(any(e["name"] == "ARK_API_KEY" for e in view["envVars"]))
+
+            # 3. Opt-in plain sync: enable module and allow specific files + env var
+            win_cfg["modules"]["secrets"] = True
+            save_sync_config(win_paths, win_cfg)
+            toggle_secret_file(win_paths, win_cfg, "agents/skills/anysearch-skill-3.1.1/.env", True)
+            toggle_secret_file(win_paths, win_cfg, "plugin_data/agy-powertools/ai-providers.json", True)
+            toggle_secret_env(win_paths, win_cfg, "ARK_API_KEY", True)
+
+            res_plain = build_secrets_bundle(
+                win_paths, load_sync_config(win_paths), bundle_path, env_override={"ARK_API_KEY": "ark-env-secret"}
+            )
+            self.assertTrue(res_plain["included"])
+            self.assertFalse(res_plain["encrypted"])
+
+            mac_cfg = load_sync_config(mac_paths)
+            mac_cfg["modules"]["secrets"] = True
+            save_sync_config(mac_paths, mac_cfg)
+            app_plain = apply_secrets_bundle(
+                mac_paths,
+                load_sync_config(mac_paths),
+                bundle_path,
+                os_name_override="darwin",
+                use_registry=False,
+            )
+            self.assertTrue(app_plain["ok"])
+            self.assertEqual(
+                (mac_paths.agents_dir / "skills" / "anysearch-skill-3.1.1" / ".env").read_text(encoding="utf-8"),
+                "ANYSEARCH_API_KEY=sk-any-secret-999\n",
+            )
+            self.assertEqual(
+                (mac_paths.antigravity_dir / "plugin_data" / "agy-powertools" / "ai-providers.json").read_text(encoding="utf-8"),
+                '{"providers":{"ark":{"apiKey":"ark-123"}}}\n',
+            )
+            zshrc_txt = (mac_paths.home_dir / ".zshrc").read_text(encoding="utf-8")
+            self.assertIn("export ARK_API_KEY='ark-env-secret'", zshrc_txt)
+
+            # 4. Encrypted sync with passphrase
+            save_secrets_passphrase(win_paths, "my-strong-pass")
+            enc_bundle = root / "enc-secrets-bundle.json"
+            res_enc = build_secrets_bundle(
+                win_paths, load_sync_config(win_paths), enc_bundle, env_override={"ARK_API_KEY": "ark-env-secret"}
+            )
+            self.assertTrue(res_enc["encrypted"])
+            raw_enc_txt = enc_bundle.read_text(encoding="utf-8")
+            self.assertNotIn("sk-any-secret-999", raw_enc_txt)
+            self.assertNotIn("ark-env-secret", raw_enc_txt)
+
+            # Missing or wrong passphrase must report needsPassphrase=True
+            res_no_pw = apply_secrets_bundle(
+                mac_paths, load_sync_config(mac_paths), enc_bundle, os_name_override="darwin", use_registry=False
+            )
+            self.assertFalse(res_no_pw["ok"])
+            self.assertTrue(res_no_pw["needsPassphrase"])
+
+            save_secrets_passphrase(mac_paths, "wrong-pass")
+            res_bad_pw = apply_secrets_bundle(
+                mac_paths, load_sync_config(mac_paths), enc_bundle, os_name_override="darwin", use_registry=False
+            )
+            self.assertFalse(res_bad_pw["ok"])
+            self.assertTrue(res_bad_pw["needsPassphrase"])
+
+            # Right passphrase decrypts and succeeds
+            save_secrets_passphrase(mac_paths, "my-strong-pass")
+            res_ok_pw = apply_secrets_bundle(
+                mac_paths, load_sync_config(mac_paths), enc_bundle, os_name_override="darwin", use_registry=False
+            )
+            self.assertTrue(res_ok_pw["ok"])
+            self.assertTrue(res_ok_pw["encrypted"])
+            os.environ.pop("ARK_API_KEY", None)
+
+
 if __name__ == "__main__":
     unittest.main()
