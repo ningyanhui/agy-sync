@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from .config_store import save_sync_config, utc_now_iso
-from .deps_provisioner import KNOWN_OFFICIAL_PLUGINS
+from .deps_provisioner import is_marketplace_plugin_entry
 from .paths import SyncPaths, is_safe_tar_member, safe_join
 from .secrets_filter import is_excluded
 from .snapshots import create_snapshot
@@ -203,8 +203,7 @@ def build_local_items_manifest(paths: SyncPaths, sync_config: dict[str, Any]) ->
                 continue
             p_entry = cfg_plugins.get(p_dir.name) or {}
             installed_from = p_entry.get("installedFrom") if isinstance(p_entry, dict) else None
-            is_marketplace = bool(installed_from) or (p_dir.name in KNOWN_OFFICIAL_PLUGINS)
-            if is_marketplace:
+            if is_marketplace_plugin_entry(p_dir.name, p_entry):
                 key = f"marketplace-plugin:{p_dir.name}"
                 catalog_id = (installed_from or {}).get("id", "")
                 enabled = bool(p_entry.get("enabled", True)) if isinstance(p_entry, dict) else True
@@ -259,6 +258,13 @@ def compute_local_tombstones(
 
     for key, meta in known.items():
         if key not in local_items and not _is_item_excluded(key, sync_config):
+            # Do not tombstone if the plugin was reclassified between marketplace-plugin and custom-plugin
+            if key.startswith("marketplace-plugin:") and f"custom-plugin:{key.split(':', 1)[1]}" in local_items:
+                tombstones.pop(key, None)
+                continue
+            if key.startswith("custom-plugin:") and f"marketplace-plugin:{key.split(':', 1)[1]}" in local_items:
+                tombstones.pop(key, None)
+                continue
             if key not in tombstones:
                 tombstones[key] = {
                     "itemKey": key,
@@ -316,6 +322,12 @@ def reconcile_inventory(
         loc = local_items.get(key)
         rem = remote_items.get(key)
         tomb = remote_tombstones.get(key)
+        # Skip legacy catalog-less marketplace-plugin entry superseded by custom-plugin
+        if key.startswith("marketplace-plugin:") and not loc:
+            pname = key.split(":", 1)[1]
+            rem_cid = str((rem or {}).get("catalogId") or "").strip()
+            if not rem_cid and (f"custom-plugin:{pname}" in local_items or f"custom-plugin:{pname}" in remote_items):
+                continue
         is_exc = bool((loc and loc.get("excluded")) or _is_item_excluded(key, sync_config))
 
         if is_exc:

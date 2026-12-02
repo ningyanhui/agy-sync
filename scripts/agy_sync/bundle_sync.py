@@ -15,10 +15,10 @@ from typing import Any
 from .config_store import load_sync_config, save_sync_config, utc_now_iso
 from .conv_sync import export_eligible_conversations, import_conversation_archive
 from .deps_provisioner import (
-    KNOWN_OFFICIAL_PLUGINS,
     build_dependencies_manifest,
     check_dependencies,
     install_dependencies,
+    is_marketplace_plugin_entry,
 )
 from .merge_engine import (
     apply_file_with_conflict_check,
@@ -94,10 +94,7 @@ def _collect_config_files(paths: SyncPaths, sync_config: dict[str, Any]) -> list
                 if not p_dir.is_dir() or p_dir.name == "agy-sync":
                     continue
                 p_entry = cfg_plugins.get(p_dir.name) or {}
-                is_marketplace = bool(isinstance(p_entry, dict) and p_entry.get("installedFrom")) or (
-                    p_dir.name in KNOWN_OFFICIAL_PLUGINS
-                )
-                if is_marketplace:
+                if is_marketplace_plugin_entry(p_dir.name, p_entry):
                     continue
                 add_tree(p_dir, f"config/plugins/{p_dir.name}")
 
@@ -273,6 +270,12 @@ def prepare_push(
     for k, item in local_items.items():
         if item.get("excluded") or k in active_tombstone_keys:
             continue
+        # Drop legacy catalog-less marketplace-plugin entry when reclassified as custom-plugin
+        if k.startswith("custom-plugin:"):
+            legacy_mp_key = f"marketplace-plugin:{item['name']}"
+            legacy_mp = merged_items_manifest.get(legacy_mp_key)
+            if isinstance(legacy_mp, dict) and not str(legacy_mp.get("catalogId") or "").strip():
+                merged_items_manifest.pop(legacy_mp_key, None)
         merged_items_manifest[k] = {
             "itemKey": k,
             "kind": item["kind"],

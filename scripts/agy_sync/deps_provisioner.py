@@ -36,6 +36,16 @@ KNOWN_OFFICIAL_PLUGINS = {
 }
 
 
+def is_marketplace_plugin_entry(plugin_name: str, cfg_entry: Any) -> bool:
+    """Return True only when config.json records an actual Marketplace install with a catalog ID."""
+    _ = plugin_name
+    if isinstance(cfg_entry, dict):
+        installed_from = cfg_entry.get("installedFrom")
+        if isinstance(installed_from, dict) and str(installed_from.get("id") or "").strip():
+            return True
+    return False
+
+
 def _which(names: list[str]) -> str:
     for n in names:
         hit = shutil.which(n)
@@ -199,7 +209,7 @@ def build_dependencies_manifest(paths: SyncPaths, sync_config: dict[str, Any]) -
                 continue
             p_entry = plugins_cfg.get(p_dir.name) or {}
             installed_from = p_entry.get("installedFrom") if isinstance(p_entry, dict) else None
-            if installed_from or p_dir.name in KNOWN_OFFICIAL_PLUGINS:
+            if is_marketplace_plugin_entry(p_dir.name, p_entry):
                 marketplace_plugins.append({
                     "dir": p_dir.name,
                     "catalogId": (installed_from or {}).get("id", ""),

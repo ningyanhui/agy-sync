@@ -14,7 +14,7 @@ const I18N = {
     statPushLabel: '上次推送',
     modulesTitle: '同步模块开关',
     modulesHint: '勾选希望在多台设备间保持一致的内容（敏感凭据与密钥默认始终排除）。',
-    transportTitle: 'Google Drive 传输与频率',
+    transportTitle: '同步传输与频率',
     transportModeLabel: '传输模式',
     transportGdriveCli: '官方 gdrive 插件账号 (零配置)',
     transportDriveFolder: 'Google Drive 桌面端本地目录',
@@ -89,7 +89,7 @@ const I18N = {
     secretsTitle: 'API Key 与环境变量同步',
     secretsHint: '默认关闭；仅显式勾选的文件与环境变量会参与同步。可设置同步口令（PBKDF2+HMAC 加密后上传，每台电脑输入一次保存在本机）。',
     secretsEnableLabel: '启用密钥同步',
-    secretsPassphraseLabel: '可选同步口令（留空则直接随私人 Google Drive 同步；设置后多台设备需填写相同口令）',
+    secretsPassphraseLabel: '可选同步口令（留空则直接随私有同步存储传输；设置后多台设备需填写相同口令）',
     secretsPassphrasePh: '输入同步口令以启用端到端加密...',
     savePassphraseBtn: '保存口令',
     clearPassphraseBtn: '清除口令',
@@ -146,7 +146,7 @@ const I18N = {
     statPushLabel: 'Last Push',
     modulesTitle: 'Sync Modules',
     modulesHint: 'Choose what stays consistent across your devices (secrets, tokens, and .env files are always excluded).',
-    transportTitle: 'Google Drive Transport & Interval',
+    transportTitle: 'Sync Transport & Interval',
     transportModeLabel: 'Transport Mode',
     transportGdriveCli: 'Official gdrive plugin (Zero-config)',
     transportDriveFolder: 'Local Google Drive Desktop folder',
@@ -221,7 +221,7 @@ const I18N = {
     secretsTitle: 'API Keys & Environment Variables Sync',
     secretsHint: 'Disabled by default; only explicitly checked files and env vars sync. Optionally set a passphrase for PBKDF2+HMAC encryption.',
     secretsEnableLabel: 'Enable Secrets Sync',
-    secretsPassphraseLabel: 'Optional Sync Passphrase (leave empty for private Drive sync, or set same passphrase on all devices)',
+    secretsPassphraseLabel: 'Optional Sync Passphrase (leave empty for direct private sync, or set same passphrase on all devices)',
     secretsPassphrasePh: 'Enter sync passphrase for encrypted bundle...',
     savePassphraseBtn: 'Save Passphrase',
     clearPassphraseBtn: 'Clear Passphrase',
@@ -755,8 +755,12 @@ function renderProgressCard(progress) {
   const stageIdxMap = new Map(SYNC_STAGES.map((s, i) => [s.key, i]));
   const curIdx = isDone ? SYNC_STAGES.length : (stageIdxMap.get(progress.stage) ?? 0);
 
-  let title = zh ? '正在执行 Google Drive 双向同步...' : 'Syncing with Google Drive...';
-  if (isDone) title = zh ? 'Google Drive 双向同步已完成' : 'Google Drive sync completed';
+  const tr = progress.transport || currentState?.config?.transport || '';
+  const targetLabel = tr === 'git-repo'
+    ? (zh ? '私有 Git 仓库' : 'Private Git Repo')
+    : 'Google Drive';
+  let title = zh ? `正在执行 ${targetLabel} 双向同步...` : `Syncing with ${targetLabel}...`;
+  if (isDone) title = zh ? `${targetLabel} 双向同步已完成` : `${targetLabel} sync completed`;
   else if (isError) title = zh ? '同步失败' : 'Sync failed';
 
   const cardCls = `progress-card${isDone ? ' done' : ''}${isError ? ' error' : ''}`;
@@ -829,7 +833,7 @@ function renderReconcile(rec) {
     pendingRemArea.innerHTML = prem.length === 0 ? '' : `
       <div class="alert-card">
         <strong>${zh ? `待同步提交的远端删除 (${prem.length} 项)` : `Queued Remote Deletions (${prem.length})`}</strong>
-        <p class="hint">${zh ? '纯后台模式下会自动推送生效；若为 gdrive-cli 模式，将在下次同步推送时从云端移除。' : 'Will be committed to Google Drive on next push.'}</p>
+        <p class="hint">${zh ? '纯后台模式下会自动推送生效；若为 gdrive-cli 模式，将在下次同步推送时从云端移除。' : 'Auto-pushed in background mode, or committed to remote storage on next push.'}</p>
         <div class="items-list">
           ${prem.map((d) => `
             <div class="row-item">

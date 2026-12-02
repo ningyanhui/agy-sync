@@ -917,6 +917,86 @@ class TestAgySync(unittest.TestCase):
             self.assertEqual((win_paths.config_dir / "rules" / "git-sync.md").read_text(encoding="utf-8"), "git sync rule v2")
             self.assertFalse((win_mirror / "AntigravitySync" / "stray-temp.txt").exists())
 
+    def test_custom_plugins_without_installed_from_sync_source_and_migrate_cleanly(self) -> None:
+        from agy_sync.bundle_sync import apply_pull, prepare_push
+        from agy_sync.reconcile import build_local_items_manifest, compute_local_tombstones
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            win_paths = SyncPaths.discover(home_dir=root / "win")
+            mac_paths = SyncPaths.discover(home_dir=root / "mac")
+            drive_dir = root / "drive"
+
+            # Create a custom plugin whose directory name used to be in KNOWN_OFFICIAL_PLUGINS,
+            # plus a genuine Marketplace plugin with installedFrom.id
+            (win_paths.config_dir / "plugins" / "office-docx").mkdir(parents=True)
+            (win_paths.config_dir / "plugins" / "office-docx" / "plugin.json").write_text(
+                json.dumps({"name": "office-docx", "version": "1.0.0"}), encoding="utf-8"
+            )
+            (win_paths.config_dir / "plugins" / "gdrive").mkdir(parents=True)
+            (win_paths.config_dir / "plugins" / "gdrive" / "plugin.json").write_text(
+                json.dumps({"name": "gdrive", "version": "0.0.11"}), encoding="utf-8"
+            )
+            win_paths.config_json_path.write_text(
+                json.dumps({
+                    "plugins": {
+                        "office-docx": {"enabled": True},
+                        "gdrive": {
+                            "installedFrom": {
+                                "id": "antigravity-plugins-official/plugin/gdrive",
+                                "marketplace": "antigravity-plugins-official",
+                                "version": "0.0.11",
+                            }
+                        },
+                    }
+                }),
+                encoding="utf-8",
+            )
+
+            win_cfg = load_sync_config(win_paths)
+            win_cfg.update({
+                "syncEnabled": True,
+                "deviceId": "pc-win",
+                "os": "windows",
+                "transport": "drive-folder",
+                "driveFolderPath": str(drive_dir),
+                # Legacy knownSyncedItems had office-docx misclassified as marketplace-plugin
+                "knownSyncedItems": {
+                    "marketplace-plugin:office-docx": {
+                        "kind": "marketplace-plugin",
+                        "name": "office-docx",
+                        "sha256": "legacy",
+                    }
+                },
+            })
+            save_sync_config(win_paths, win_cfg)
+
+            local_items = build_local_items_manifest(win_paths, win_cfg)
+            self.assertIn("custom-plugin:office-docx", local_items)
+            self.assertNotIn("marketplace-plugin:office-docx", local_items)
+            self.assertIn("marketplace-plugin:gdrive", local_items)
+
+            # Reclassification must NOT emit a false tombstone
+            tombstones = compute_local_tombstones(local_items, win_cfg)
+            self.assertNotIn("marketplace-plugin:office-docx", tombstones)
+
+            prepare_push(win_paths, win_cfg)
+
+            mac_cfg = load_sync_config(mac_paths)
+            mac_cfg.update({
+                "syncEnabled": True,
+                "deviceId": "pc-mac",
+                "os": "macos",
+                "transport": "drive-folder",
+                "driveFolderPath": str(drive_dir),
+            })
+            save_sync_config(mac_paths, mac_cfg)
+            apply_pull(mac_paths, mac_cfg, dry_run=False, auto_install_deps=False)
+
+            # office-docx source files MUST be synced onto Mac; gdrive remains marketplace-only
+            self.assertTrue((mac_paths.config_dir / "plugins" / "office-docx" / "plugin.json").exists())
+            self.assertFalse((mac_paths.config_dir / "plugins" / "gdrive" / "plugin.json").exists())
+
 
 if __name__ == "__main__":
     unittest.main()
