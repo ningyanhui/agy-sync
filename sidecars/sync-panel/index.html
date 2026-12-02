@@ -124,10 +124,13 @@
             </div>
             <div class="btn-group" style="margin-top:10px;">
               <button id="saveOAuthBtn" class="btn" data-i18n="saveOAuth">保存凭据</button>
+              <button id="importOAuthJsonBtn" class="btn" data-i18n="importOAuthJson">导入 credentials.json</button>
+              <input type="file" id="oauthJsonFileInput" accept=".json,application/json" class="hidden" />
               <button id="startOAuthBtn" class="btn primary" data-i18n="startOAuth">浏览器授权登录</button>
               <button id="logoutOAuthBtn" class="btn hidden" data-i18n="logoutOAuth">退出授权</button>
             </div>
-            <details style="margin-top:8px;">
+            <div id="oauthInlineMsg" style="margin-top:8px;"></div>
+            <details id="oauthGuideDetails" style="margin-top:8px;">
               <summary class="hint" style="cursor:pointer;" data-i18n="oauthGuideSummary">如何获取一次性的 Google OAuth Client ID？（多台设备共用同一组）</summary>
               <div class="row-sub" style="margin-top:4px;" data-i18n="oauthGuideBody">
                 1. 在 Google Cloud Console 启用 Google Drive API；2. OAuth 同意屏幕选 External 并添加自己为测试用户；3. 创建凭据 → OAuth 客户端 ID → 应用类型选「桌面应用 (Desktop app)」，将 Client ID 与 Secret 填入上方并点击「浏览器授权登录」。

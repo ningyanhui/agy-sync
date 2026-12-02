@@ -109,6 +109,7 @@ const I18N = {
     modeGdriveApi: 'Google Drive 直连 API',
     oauthTitle: 'Google Drive 直连授权 (OAuth 2.0)',
     saveOAuth: '保存凭据',
+    importOAuthJson: '导入 credentials.json',
     startOAuth: '浏览器授权登录',
     logoutOAuth: '退出授权',
     oauthGuideSummary: '如何获取一次性的 Google OAuth Client ID？（多台设备共用同一组）',
@@ -224,6 +225,7 @@ const I18N = {
     modeGdriveApi: 'Direct Google Drive API',
     oauthTitle: 'Direct Google Drive OAuth 2.0',
     saveOAuth: 'Save Credentials',
+    importOAuthJson: 'Import credentials.json',
     startOAuth: 'Sign in with Google',
     logoutOAuth: 'Sign Out',
     oauthGuideSummary: 'How to create a one-time Google OAuth Client ID (shared across all devices)',
@@ -1128,6 +1130,17 @@ document.getElementById('transportSelect').addEventListener('change', (e) => {
   document.getElementById('gdriveApiPanel').classList.toggle('hidden', e.target.value !== 'gdrive-api');
 });
 
+function setOAuthInlineMsg(html, type = 'warn') {
+  const el = document.getElementById('oauthInlineMsg');
+  if (!el) return;
+  if (!html) {
+    el.innerHTML = '';
+    return;
+  }
+  const cls = type === 'danger' ? 'danger' : (type === 'ok' ? 'ok' : '');
+  el.innerHTML = `<div class="alert-card ${cls}" style="margin-bottom:0;">${html}</div>`;
+}
+
 document.getElementById('saveOAuthBtn').addEventListener('click', async () => {
   const clientId = document.getElementById('oauthClientIdInput').value.trim();
   const clientSecret = document.getElementById('oauthClientSecretInput').value.trim();
@@ -1135,21 +1148,49 @@ document.getElementById('saveOAuthBtn').addEventListener('click', async () => {
   try {
     const next = await api('/api/oauth-save-client', { clientId, clientSecret });
     document.getElementById('oauthClientSecretInput').value = '';
+    setOAuthInlineMsg('');
     renderState(next);
     showToast(activeLang() === 'zh' ? 'OAuth 凭据已安全保存在本机' : 'OAuth credentials saved locally');
   } catch (e) {
+    setOAuthInlineMsg(`<strong>${escapeHtml(e.message)}</strong>`, 'danger');
     showToast(e.message);
   }
 });
 
 let oauthPollTimer = null;
-document.getElementById('startOAuthBtn').addEventListener('click', async () => {
+async function triggerOAuthStart() {
   const zh = activeLang() === 'zh';
+  const inputId = document.getElementById('oauthClientIdInput').value.trim();
+  const inputSecret = document.getElementById('oauthClientSecretInput').value.trim();
+
   try {
+    if (inputId && (!currentState?.oauth?.configured || inputSecret)) {
+      const saved = await api('/api/oauth-save-client', { clientId: inputId, clientSecret: inputSecret });
+      document.getElementById('oauthClientSecretInput').value = '';
+      renderState(saved);
+    }
+
+    if (!currentState?.oauth?.configured && !inputId) {
+      const guide = document.getElementById('oauthGuideDetails');
+      if (guide) guide.open = true;
+      document.getElementById('oauthClientIdInput')?.focus();
+      setOAuthInlineMsg(
+        `<strong>${zh ? '请先提供一次性的 Google OAuth Client ID（无法跳过向 Google 注册应用直接登录）' : 'Please provide a one-time Google OAuth Client ID first'}</strong>
+         <div class="row-sub" style="margin-top:4px;">
+           ${zh
+             ? '① <a href="https://console.cloud.google.com/apis/credentials" target="_blank">打开 Google Cloud Console 创建桌面端 OAuth 凭据</a> 并下载 JSON，点击上方「导入 credentials.json」即可自动填入并直接拉起浏览器登录；<br/>② 或将传输模式改为「Google Drive 桌面端本地目录」（完全免填）。'
+             : '① <a href="https://console.cloud.google.com/apis/credentials" target="_blank">Create a Desktop OAuth client in Google Cloud Console</a>, download JSON, and click "Import credentials.json" above to auto-fill & launch login.<br/>② Or switch Transport Mode to Drive Folder (zero credentials needed).'}
+         </div>`,
+        'warn'
+      );
+      return;
+    }
+
     const res = await api('/api/oauth-start', {});
-    showBanner(
+    setOAuthInlineMsg(
       `<strong>${zh ? '请在打开的浏览器窗口中完成 Google 账号授权...' : 'Complete Google authorization in your browser...'}</strong>
-       ${res.authUrl ? `<div class="row-sub" style="margin-top:4px;"><a href="${escapeHtml(res.authUrl)}" target="_blank">${escapeHtml(res.authUrl)}</a></div>` : ''}`
+       ${res.authUrl ? `<div class="row-sub" style="margin-top:4px;word-break:break-all;"><a href="${escapeHtml(res.authUrl)}" target="_blank">${escapeHtml(res.authUrl)}</a></div>` : ''}`,
+      'ok'
     );
     clearInterval(oauthPollTimer);
     let tries = 0;
@@ -1159,7 +1200,7 @@ document.getElementById('startOAuthBtn').addEventListener('click', async () => {
         const st = await api('/api/state');
         if (st.oauth?.authorized) {
           clearInterval(oauthPollTimer);
-          clearBanner();
+          setOAuthInlineMsg('');
           renderState(st);
           showToast(zh ? 'Google Drive 授权成功！' : 'Google Drive authorized!');
         }
@@ -1167,7 +1208,42 @@ document.getElementById('startOAuthBtn').addEventListener('click', async () => {
       if (tries >= 90) clearInterval(oauthPollTimer);
     }, 2000);
   } catch (e) {
+    setOAuthInlineMsg(`<strong>${escapeHtml(e.message)}</strong>`, 'danger');
     showToast(e.message);
+  }
+}
+
+document.getElementById('startOAuthBtn').addEventListener('click', triggerOAuthStart);
+
+document.getElementById('importOAuthJsonBtn').addEventListener('click', () => {
+  const inp = document.getElementById('oauthJsonFileInput');
+  if (inp) {
+    inp.value = '';
+    inp.click();
+  }
+});
+
+document.getElementById('oauthJsonFileInput').addEventListener('change', async (e) => {
+  const file = e.target.files?.[0];
+  if (!file) return;
+  const zh = activeLang() === 'zh';
+  try {
+    const parsed = JSON.parse(await file.text());
+    const cred = parsed.installed || parsed.web || parsed;
+    const cid = String(cred.client_id || cred.clientId || '').trim();
+    const csec = String(cred.client_secret || cred.clientSecret || '').trim();
+    if (!cid) {
+      throw new Error(zh ? '该 JSON 文件中未找到 client_id 字段' : 'client_id not found in selected JSON file');
+    }
+    document.getElementById('oauthClientIdInput').value = cid;
+    const saved = await api('/api/oauth-save-client', { clientId: cid, clientSecret: csec });
+    document.getElementById('oauthClientSecretInput').value = '';
+    renderState(saved);
+    showToast(zh ? '已导入凭据，正在拉起浏览器授权...' : 'Credentials imported, starting sign-in...');
+    await triggerOAuthStart();
+  } catch (err) {
+    setOAuthInlineMsg(`<strong>${escapeHtml(err.message)}</strong>`, 'danger');
+    showToast(err.message);
   }
 });
 

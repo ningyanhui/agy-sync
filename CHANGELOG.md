@@ -2,6 +2,11 @@
 
 All notable changes to `agy-sync` are documented in this file.
 
+## [1.3.1] - 2026-12-02
+
+### Fixed
+- **OAuth Login Inline Feedback & 1-Click JSON Import**: Fixed silent failure UX when clicking **Sign in with Google** without saved credentials (scrolls/alerts out of view), added auto-save when Client ID is typed in the input, added inline status/link box directly below the OAuth buttons, and added **Import `credentials.json`** to auto-fill and immediately launch browser sign-in.
+
 ## [1.3.0] - 2026-12-02
 
 ### Added
