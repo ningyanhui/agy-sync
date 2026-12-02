@@ -2,6 +2,11 @@
 
 All notable changes to `agy-sync` are documented in this file.
 
+## [1.2.1] - 2026-12-02
+
+### Fixed
+- **Dependency Check False Positives**: Skip zero-dependency Node packages (`package.json` without non-empty `dependencies` or `optionalDependencies`) and zero-dependency Python packages (comment-only `requirements.txt` or empty `pyproject.toml` dependencies) when auditing `missingPackageDeps`.
+
 ## [1.2.0] - 2026-12-02
 
 ### Added

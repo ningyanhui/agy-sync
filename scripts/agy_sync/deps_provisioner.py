@@ -10,6 +10,11 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+try:
+    import tomllib  # type: ignore[import-not-found]
+except ImportError:  # pragma: no cover - Python < 3.11 fallback
+    tomllib = None  # type: ignore[assignment]
+
 from .paths import (
     SyncPaths,
     current_os_name,
@@ -88,10 +93,56 @@ def _infer_pip_package(cmd: str) -> str:
     return ""
 
 
+def _package_json_has_runtime_deps(pkg_json_path: Path) -> bool:
+    if not pkg_json_path.exists():
+        return False
+    try:
+        data = json.loads(pkg_json_path.read_text(encoding="utf-8"))
+    except Exception:
+        return False
+    if not isinstance(data, dict):
+        return False
+    deps = data.get("dependencies")
+    opt_deps = data.get("optionalDependencies")
+    return (isinstance(deps, dict) and len(deps) > 0) or (isinstance(opt_deps, dict) and len(opt_deps) > 0)
+
+
+def _python_manifest_has_deps(pkg_dir: Path) -> bool:
+    req_path = pkg_dir / "requirements.txt"
+    if req_path.exists():
+        try:
+            for line in req_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                stripped = line.strip()
+                if stripped and not stripped.startswith("#"):
+                    return True
+        except Exception:
+            pass
+
+    pyproj_path = pkg_dir / "pyproject.toml"
+    if pyproj_path.exists():
+        try:
+            raw = pyproj_path.read_text(encoding="utf-8")
+            if tomllib is not None:
+                data = tomllib.loads(raw)
+                proj_deps = (data.get("project") or {}).get("dependencies")
+                if isinstance(proj_deps, list) and any(str(x).strip() for x in proj_deps):
+                    return True
+                poetry_deps = ((data.get("tool") or {}).get("poetry") or {}).get("dependencies")
+                if isinstance(poetry_deps, dict) and any(k != "python" for k in poetry_deps):
+                    return True
+            else:
+                return bool(re.search(r"dependencies\s*=\s*\[[^\]]+\]", raw, re.DOTALL))
+        except Exception:
+            return False
+    return False
+
+
 def _inspect_package_dir(pkg_dir: Path, kind: str, name: str, home_dir: Path, runtimes: dict[str, str]) -> dict[str, Any]:
     has_pkg_json = (pkg_dir / "package.json").exists()
     has_req_txt = (pkg_dir / "requirements.txt").exists()
     has_pyproject = (pkg_dir / "pyproject.toml").exists()
+    has_npm_deps = _package_json_has_runtime_deps(pkg_dir / "package.json")
+    has_py_deps = _python_manifest_has_deps(pkg_dir)
     has_install_sh = (pkg_dir / "install.sh").exists()
     has_install_ps1 = (pkg_dir / "install.ps1").exists()
 
@@ -118,6 +169,8 @@ def _inspect_package_dir(pkg_dir: Path, kind: str, name: str, home_dir: Path, ru
         "hasPackageJson": has_pkg_json,
         "hasRequirementsTxt": has_req_txt,
         "hasPyprojectToml": has_pyproject,
+        "hasNpmDeps": has_npm_deps,
+        "hasPythonDeps": has_py_deps,
         "hasInstallSh": has_install_sh,
         "hasInstallPs1": has_install_ps1,
         "gitRemote": normalize_git_remote(get_git_remote_origin(pkg_dir)),
@@ -173,7 +226,7 @@ def build_dependencies_manifest(paths: SyncPaths, sync_config: dict[str, Any]) -
             if not s_dir.is_dir():
                 continue
             info = _inspect_package_dir(s_dir, skill_root_kind, s_dir.name, paths.home_dir, runtimes)
-            if info["hasPackageJson"] or info["hasRequirementsTxt"] or info["hasPyprojectToml"]:
+            if info["hasNpmDeps"] or info["hasPythonDeps"]:
                 custom_packages.append(info)
 
     global_mcps: dict[str, Any] = {}
@@ -264,14 +317,20 @@ def check_dependencies(paths: SyncPaths, manifest: dict[str, Any] | None = None)
         pkg_dir = _resolve_package_dir(paths, pkg["kind"], pkg["name"])
         if not pkg_dir.exists():
             continue
-        if pkg.get("hasPackageJson") and not (pkg_dir / "node_modules").exists():
+        needs_npm = pkg["hasNpmDeps"] if "hasNpmDeps" in pkg else (
+            bool(pkg.get("hasPackageJson")) and _package_json_has_runtime_deps(pkg_dir / "package.json")
+        )
+        if needs_npm and not (pkg_dir / "node_modules").exists():
             missing_pkg_deps.append({
                 "kind": pkg["kind"],
                 "name": pkg["name"],
                 "type": "npm",
                 "path": str(pkg_dir),
             })
-        if (pkg.get("hasRequirementsTxt") or pkg.get("hasPyprojectToml")) and not (pkg_dir / ".venv").exists():
+        needs_py = pkg["hasPythonDeps"] if "hasPythonDeps" in pkg else (
+            bool(pkg.get("hasRequirementsTxt") or pkg.get("hasPyprojectToml")) and _python_manifest_has_deps(pkg_dir)
+        )
+        if needs_py and not (pkg_dir / ".venv").exists():
             missing_pkg_deps.append({
                 "kind": pkg["kind"],
                 "name": pkg["name"],

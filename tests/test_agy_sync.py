@@ -227,7 +227,7 @@ class TestAgySync(unittest.TestCase):
             custom_p.mkdir(parents=True)
             (win_paths.config_dir / "plugins" / "gdrive").mkdir(parents=True)
             (custom_p / "plugin.json").write_text('{"name": "my-custom"}', encoding="utf-8")
-            (custom_p / "package.json").write_text('{"name": "my-custom", "version": "1.0.0"}', encoding="utf-8")
+            (custom_p / "package.json").write_text('{"name": "my-custom", "version": "1.0.0", "dependencies": {"zod": "^3.23.0"}}', encoding="utf-8")
             (custom_p / "mcp_config.json").write_text(
                 json.dumps({"mcpServers": {"demo": {"command": r"C:\Program Files\nodejs\node.exe", "args": ["./srv.js"]}}}),
                 encoding="utf-8",
@@ -767,6 +767,60 @@ class TestAgySync(unittest.TestCase):
             cleared = clear_progress(paths)
             self.assertFalse(cleared["running"])
             self.assertEqual(cleared["stage"], "idle")
+
+
+    def test_zero_dependency_packages_not_flagged_missing(self) -> None:
+        from agy_sync.deps_provisioner import check_dependencies
+
+        with tempfile.TemporaryDirectory() as td:
+            paths = SyncPaths.discover(home_dir=Path(td) / "home")
+
+            # 1. Zero-dep npm plugin (no dependencies key) & zero-dep skill (empty dependencies: {})
+            p_zero = paths.config_dir / "plugins" / "zero-plugin"
+            p_zero.mkdir(parents=True)
+            (p_zero / "package.json").write_text('{"name": "zero-plugin", "version": "1.0.0"}', encoding="utf-8")
+
+            s_zero = paths.agents_dir / "skills" / "zero-skill"
+            s_zero.mkdir(parents=True)
+            (s_zero / "package.json").write_text('{"name": "zero-skill", "dependencies": {}}', encoding="utf-8")
+
+            # 2. Comment-only requirements.txt and zero-dep pyproject.toml
+            s_py_zero = paths.agents_dir / "skills" / "py-zero"
+            s_py_zero.mkdir(parents=True)
+            (s_py_zero / "requirements.txt").write_text("# pure stdlib\n\n", encoding="utf-8")
+            (s_py_zero / "pyproject.toml").write_text('[project]\nname = "py-zero"\ndependencies = []\n', encoding="utf-8")
+
+            # 3. Genuine npm dependency plugin (without node_modules -> flagged, with node_modules -> ok)
+            p_real = paths.config_dir / "plugins" / "real-plugin"
+            p_real.mkdir(parents=True)
+            (p_real / "package.json").write_text(
+                '{"name": "real-plugin", "dependencies": {"lodash": "^4.17.21"}}',
+                encoding="utf-8",
+            )
+
+            audit1 = check_dependencies(paths)
+            flagged = {(d["name"], d["type"]) for d in audit1["missingPackageDeps"]}
+            self.assertEqual(flagged, {("real-plugin", "npm")})
+
+            # Legacy manifest (only hasPackageJson=True, no hasNpmDeps) must still skip zero-dep local package.json
+            legacy_manifest = {
+                "marketplacePlugins": [],
+                "packages": [
+                    {"kind": "custom-plugin", "name": "zero-plugin", "hasPackageJson": True},
+                    {"kind": "custom-plugin", "name": "real-plugin", "hasPackageJson": True},
+                ],
+                "globalMcps": {},
+            }
+            audit_legacy = check_dependencies(paths, manifest=legacy_manifest)
+            self.assertEqual(
+                [(d["name"], d["type"]) for d in audit_legacy["missingPackageDeps"]],
+                [("real-plugin", "npm")],
+            )
+
+            # Create node_modules for real-plugin -> no missing package deps
+            (p_real / "node_modules").mkdir()
+            audit2 = check_dependencies(paths)
+            self.assertEqual(audit2["missingPackageDeps"], [])
 
 
 if __name__ == "__main__":
