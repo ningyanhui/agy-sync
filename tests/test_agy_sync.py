@@ -997,6 +997,152 @@ class TestAgySync(unittest.TestCase):
             self.assertTrue((mac_paths.config_dir / "plugins" / "office-docx" / "plugin.json").exists())
             self.assertFalse((mac_paths.config_dir / "plugins" / "gdrive" / "plugin.json").exists())
 
+    def test_conversation_transport_switch_index_merge_and_memories_preservation(self) -> None:
+        import shutil
+        import sqlite3
+        import tarfile
+        from agy_sync.bundle_sync import apply_pull, prepare_push
+        from agy_sync.git_transport import git_mirror_dir, run_git_repo_sync
+
+        def _create_conv_db(db_path: Path, text: str) -> None:
+            db_path.parent.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(str(db_path))
+            conn.execute("CREATE TABLE IF NOT EXISTS steps (id INTEGER PRIMARY KEY, body TEXT)")
+            conn.execute("INSERT INTO steps (body) VALUES (?)", (text,))
+            conn.commit()
+            conn.close()
+
+        def _init_summaries_db(db_path: Path, rows: list[tuple[str, str, str, str, int, str]]) -> None:
+            db_path.parent.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(str(db_path))
+            conn.execute(
+                """CREATE TABLE IF NOT EXISTS conversation_summaries (
+                    conversation_id TEXT PRIMARY KEY,
+                    title TEXT,
+                    project_id TEXT,
+                    workspace_uris TEXT,
+                    step_count INTEGER,
+                    last_modified_time TEXT,
+                    parent_conversation_id TEXT,
+                    raw_summary BLOB
+                )"""
+            )
+            for cid, title, pid, ws, steps, mtime in rows:
+                conn.execute(
+                    "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, '', ?)",
+                    (cid, title, pid, ws, steps, mtime, b""),
+                )
+            conn.commit()
+            conn.close()
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bare_remote = root / "remote.git"
+            subprocess.run(["git", "init", "--bare", str(bare_remote)], check=True, capture_output=True)
+
+            drive_dir = root / "drive"
+            win_paths = SyncPaths.discover(home_dir=root / "win")
+            mac_paths = SyncPaths.discover(home_dir=root / "mac")
+
+            # Device A projects: one checked ('proj-keep'), one excluded ('proj-skip')
+            proj_keep = root / "win_proj_keep"
+            proj_skip = root / "win_proj_skip"
+            proj_keep.mkdir()
+            proj_skip.mkdir()
+
+            cid_a_global = "11111111-1111-1111-1111-111111111111"
+            cid_a_proj = "22222222-2222-2222-2222-222222222222"
+            cid_a_excl = "33333333-3333-3333-3333-333333333333"
+            _create_conv_db(win_paths.conversations_dir / f"{cid_a_global}.db", "global-a")
+            _create_conv_db(win_paths.conversations_dir / f"{cid_a_proj}.db", "proj-keep")
+            _create_conv_db(win_paths.conversations_dir / f"{cid_a_excl}.db", "proj-skip")
+            _init_summaries_db(
+                win_paths.conversation_summaries_db,
+                [
+                    (cid_a_global, "Global A", "outside-of-project", "", 5, "2026-12-02T10:00:00Z"),
+                    (cid_a_proj, "Proj Keep", "proj-keep", json.dumps([proj_keep.as_uri()]), 8, "2026-12-02T11:00:00Z"),
+                    (cid_a_excl, "Proj Skip", "proj-skip", json.dumps([proj_skip.as_uri()]), 3, "2026-12-02T11:30:00Z"),
+                ],
+            )
+            mem_file = win_paths.home_dir / ".mempalace" / "notes.txt"
+            mem_file.parent.mkdir(parents=True, exist_ok=True)
+            mem_file.write_text("win memory v1", encoding="utf-8")
+
+            win_cfg = load_sync_config(win_paths)
+            win_cfg.update({
+                "syncEnabled": True,
+                "deviceId": "pc-win",
+                "os": "windows",
+                "transport": "drive-folder",
+                "driveFolderPath": str(drive_dir),
+                "projectBindings": {"proj-keep": str(proj_keep), "proj-skip": str(proj_skip)},
+                "excludedProjects": ["proj-skip"],
+            })
+            save_sync_config(win_paths, win_cfg)
+            prepare_push(win_paths, load_sync_config(win_paths))
+
+            # Switch Device A from drive-folder to a brand-new git-repo
+            win_cfg = load_sync_config(win_paths)
+            win_cfg.update({
+                "transport": "git-repo",
+                "gitRepoUrl": str(bare_remote),
+                "gitBranch": "main",
+            })
+            save_sync_config(win_paths, win_cfg)
+            res_a = run_git_repo_sync(win_paths, load_sync_config(win_paths))
+            self.assertTrue(res_a["ok"])
+
+            mirror_a = git_mirror_dir(win_paths) / "AntigravitySync"
+            # Checked conversations MUST be backfilled; excluded project MUST NOT be exported
+            idx_a = json.loads((mirror_a / "conversations-index.json").read_text(encoding="utf-8"))
+            self.assertEqual(set(idx_a["conversations"].keys()), {cid_a_global, cid_a_proj})
+            self.assertTrue((mirror_a / "conversations" / "_global" / f"{cid_a_global}.tar.gz").exists())
+            proj_hash = idx_a["conversations"][cid_a_proj]["archiveRel"]
+            self.assertTrue((mirror_a / proj_hash).exists())
+            self.assertNotIn(cid_a_excl, idx_a["conversations"])
+
+            # Device B has 1 distinct global conversation, 0 local memory files, and NO local copy of proj-keep
+            cid_b_global = "44444444-4444-4444-4444-444444444444"
+            _create_conv_db(mac_paths.conversations_dir / f"{cid_b_global}.db", "global-b")
+            _init_summaries_db(
+                mac_paths.conversation_summaries_db,
+                [(cid_b_global, "Global B", "outside-of-project", "", 4, "2026-12-02T12:00:00Z")],
+            )
+            mac_cfg = load_sync_config(mac_paths)
+            mac_cfg.update({
+                "syncEnabled": True,
+                "deviceId": "pc-mac",
+                "os": "macos",
+                "transport": "git-repo",
+                "gitRepoUrl": str(bare_remote),
+                "gitBranch": "main",
+            })
+            save_sync_config(mac_paths, mac_cfg)
+            res_b = run_git_repo_sync(mac_paths, load_sync_config(mac_paths))
+            self.assertTrue(res_b["ok"])
+
+            # Device B imported Device A's global conv, skipped unbound proj-keep, and kept all 3 in index
+            self.assertTrue((mac_paths.conversations_dir / f"{cid_a_global}.db").exists())
+            self.assertFalse((mac_paths.conversations_dir / f"{cid_a_proj}.db").exists())
+            mirror_b = git_mirror_dir(mac_paths) / "AntigravitySync"
+            idx_b = json.loads((mirror_b / "conversations-index.json").read_text(encoding="utf-8"))
+            self.assertEqual(set(idx_b["conversations"].keys()), {cid_a_global, cid_a_proj, cid_b_global})
+
+            # Verify memories preservation when a device with 0 local memory files runs prepare_push
+            mem_only_paths = SyncPaths.discover(home_dir=root / "mem_empty")
+            mem_empty_cfg = load_sync_config(mem_only_paths)
+            mem_empty_cfg.update({
+                "syncEnabled": True,
+                "deviceId": "pc-empty",
+                "transport": "gdrive-cli",
+            })
+            save_sync_config(mem_only_paths, mem_empty_cfg)
+            mem_only_paths.staging_pull_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(mirror_b / "memories-bundle.tar.gz", mem_only_paths.staging_pull_dir / "memories-bundle.tar.gz")
+            prepare_push(mem_only_paths, mem_empty_cfg)
+            with tarfile.open(mem_only_paths.staging_push_dir / "memories-bundle.tar.gz", "r:gz") as tf:
+                self.assertIn("files/mempalace/notes.txt", tf.getnames())
+
 
 if __name__ == "__main__":
     unittest.main()

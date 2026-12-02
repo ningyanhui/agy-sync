@@ -133,7 +133,7 @@ def run_git_repo_sync(paths: SyncPaths, sync_config: dict[str, Any]) -> dict[str
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(item["localPath"], dst)
 
-    for fname in ("sync-meta.json", "config-bundle.tar.gz", "secrets-bundle.json"):
+    for fname in ("sync-meta.json", "config-bundle.tar.gz", "memories-bundle.tar.gz", "secrets-bundle.json", "conversations-index.json"):
         src = sync_root / fname
         if src.exists() and src.is_file():
             shutil.copy2(src, pull_dir / fname)

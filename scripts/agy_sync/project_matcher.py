@@ -9,7 +9,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from .paths import SyncPaths, file_uri_to_path, normalize_compare_path, path_to_file_uri
+from .paths import SyncPaths, file_uri_to_path, normalize_compare_path, path_to_file_uri, resolve_remote_cache_dir
 
 
 def normalize_git_remote(url: str) -> str:
@@ -285,12 +285,10 @@ def compute_shared_projects(
 
 
 def _load_remote_meta_for_projects(paths: SyncPaths, sync_config: dict[str, Any]) -> dict[str, Any]:
-    pull_dir = paths.staging_pull_dir
-    if sync_config.get("transport") == "drive-folder" and sync_config.get("driveFolderPath"):
-        pull_dir = Path(sync_config["driveFolderPath"]).expanduser() / (
-            sync_config.get("driveRootName") or "AntigravitySync"
-        )
+    pull_dir = resolve_remote_cache_dir(paths, sync_config)
     meta_file = pull_dir / "sync-meta.json"
+    if not meta_file.exists() and pull_dir != paths.staging_pull_dir:
+        meta_file = paths.staging_pull_dir / "sync-meta.json"
     if not meta_file.exists():
         return {}
     try:

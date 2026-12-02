@@ -26,7 +26,7 @@ from .merge_engine import (
     merge_portable_into_local_config,
     sha256_bytes,
 )
-from .paths import SyncPaths, is_safe_tar_member, safe_join
+from .paths import SyncPaths, is_safe_tar_member, resolve_remote_cache_dir, safe_join
 from .progress import update_progress
 from .project_matcher import compute_shared_projects, discover_local_projects
 from .reconcile import (
@@ -213,15 +213,17 @@ def prepare_push(
     staging = paths.staging_push_dir
     staging.mkdir(parents=True, exist_ok=True)
     modules = sync_config.get("modules") or {}
-    do_convs = modules.get("conversations", True) if include_conversations is None else bool(include_conversations)
+    do_proj_convs = bool(modules.get("conversations", True))
+    do_global_convs = bool(modules.get("globalConversations", True))
+    do_convs = (do_proj_convs or do_global_convs) if include_conversations is None else bool(include_conversations)
+
+    remote_cache_dir = resolve_remote_cache_dir(paths, sync_config)
 
     # Load existing remote meta if previously pulled so other devices' entries, items, and tombstones are preserved
     existing_remote: dict[str, Any] = {}
-    pulled_meta = paths.staging_pull_dir / "sync-meta.json"
-    if not pulled_meta.exists() and sync_config.get("transport") == "drive-folder" and sync_config.get("driveFolderPath"):
-        cand = Path(sync_config["driveFolderPath"]).expanduser() / (sync_config.get("driveRootName") or "AntigravitySync") / "sync-meta.json"
-        if cand.exists():
-            pulled_meta = cand
+    pulled_meta = remote_cache_dir / "sync-meta.json"
+    if not pulled_meta.exists() and remote_cache_dir != paths.staging_pull_dir:
+        pulled_meta = paths.staging_pull_dir / "sync-meta.json"
     if pulled_meta.exists():
         try:
             existing_remote = json.loads(pulled_meta.read_text(encoding="utf-8"))
@@ -301,11 +303,9 @@ def prepare_push(
     # Preserve files from previous remote bundle for items active on other devices (e.g. excluded only on this PC)
     local_logicals = {logical for logical, _ in cfg_files}
     preserved_cfg_entries: list[tuple[str, bytes, float]] = []
-    prev_cfg_bundle = paths.staging_pull_dir / "config-bundle.tar.gz"
-    if not prev_cfg_bundle.exists() and sync_config.get("transport") == "drive-folder" and sync_config.get("driveFolderPath"):
-        cand_b = Path(sync_config["driveFolderPath"]).expanduser() / (sync_config.get("driveRootName") or "AntigravitySync") / "config-bundle.tar.gz"
-        if cand_b.exists():
-            prev_cfg_bundle = cand_b
+    prev_cfg_bundle = remote_cache_dir / "config-bundle.tar.gz"
+    if not prev_cfg_bundle.exists() and remote_cache_dir != paths.staging_pull_dir:
+        prev_cfg_bundle = paths.staging_pull_dir / "config-bundle.tar.gz"
     if prev_cfg_bundle.exists():
         try:
             with tarfile.open(prev_cfg_bundle, "r:gz") as rtar:
@@ -356,11 +356,41 @@ def prepare_push(
 
     if modules.get("memories", True):
         mem_files = _collect_memory_files(paths, sync_config)
+        mem_ignores = _effective_ignores(sync_config)
+        local_mem_logicals = {logical for logical, _ in mem_files}
+        preserved_mem_entries: list[tuple[str, bytes, float]] = []
+        prev_mem_bundle = remote_cache_dir / "memories-bundle.tar.gz"
+        if not prev_mem_bundle.exists() and remote_cache_dir != paths.staging_pull_dir:
+            prev_mem_bundle = paths.staging_pull_dir / "memories-bundle.tar.gz"
+        if prev_mem_bundle.exists():
+            try:
+                with tarfile.open(prev_mem_bundle, "r:gz") as rtar:
+                    for m in rtar.getmembers():
+                        if not is_safe_tar_member(m) or not m.name.startswith("files/"):
+                            continue
+                        logical = m.name[len("files/"):]
+                        if logical in local_mem_logicals:
+                            continue
+                        excluded, _ = is_excluded(logical, mem_ignores)
+                        if excluded:
+                            continue
+                        preserved_mem_entries.append((logical, rtar.extractfile(m).read(), float(m.mtime or 0)))
+            except Exception:
+                pass
         mem_bundle_path = staging / "memories-bundle.tar.gz"
-        mem_hashes = _write_tar_from_files(mem_bundle_path, mem_files)
+        mem_hashes = _write_tar_from_files(mem_bundle_path, mem_files, preserved_entries=preserved_mem_entries)
         artifacts.append({"remotePath": "memories-bundle.tar.gz", "localPath": str(mem_bundle_path)})
         for k, v in mem_hashes.items():
             new_hashes[k] = v["sha256"]
+
+    transport = str(sync_config.get("transport") or "gdrive-cli")
+    root_name = str(sync_config.get("driveRootName") or "AntigravitySync")
+    remote_mirror_dir: Path | None = None
+    if transport == "drive-folder" and sync_config.get("driveFolderPath"):
+        remote_mirror_dir = Path(str(sync_config["driveFolderPath"])).expanduser() / root_name
+    elif transport == "git-repo":
+        remote_mirror_dir = paths.plugin_data_dir / "git-sync-repo" / root_name
+    force_conv_export = bool(sync_config.get("lastSyncedTransport")) and str(sync_config.get("lastSyncedTransport")) != transport
 
     conv_summary = {"exportedCount": 0, "totalIndexed": 0}
     if do_convs:
@@ -368,10 +398,38 @@ def prepare_push(
             paths,
             sync_config,
             staging / "conversations",
-            include_global=bool(modules.get("globalConversations", True)),
+            include_global=do_global_convs if include_conversations is None else True,
+            include_projects=do_proj_convs if include_conversations is None else True,
+            remote_mirror_dir=remote_mirror_dir,
+            force_export=force_conv_export,
         )
+        prev_conv_entries: dict[str, Any] = {}
+        prev_conv_file = remote_cache_dir / "conversations-index.json"
+        if not prev_conv_file.exists() and remote_cache_dir != paths.staging_pull_dir:
+            prev_conv_file = paths.staging_pull_dir / "conversations-index.json"
+        if prev_conv_file.exists():
+            try:
+                prev_conv_entries = (json.loads(prev_conv_file.read_text(encoding="utf-8")).get("conversations")) or {}
+            except Exception:
+                prev_conv_entries = {}
+        merged_convs: dict[str, Any] = dict(prev_conv_entries)
+        for cid, local_entry in (conv_index.get("conversations") or {}).items():
+            prev_entry = merged_convs.get(cid)
+            if not isinstance(prev_entry, dict):
+                merged_convs[cid] = local_entry
+                continue
+            loc_key = (int(local_entry.get("stepCount") or 0), str(local_entry.get("lastModifiedTime") or ""))
+            rem_key = (int(prev_entry.get("stepCount") or 0), str(prev_entry.get("lastModifiedTime") or ""))
+            if loc_key >= rem_key:
+                merged_convs[cid] = local_entry
+
+        merged_conv_index = {
+            "schemaVersion": 1,
+            "conversations": merged_convs,
+            "exported": conv_index.get("exported") or [],
+        }
         conv_index_path = staging / "conversations-index.json"
-        conv_index_path.write_text(json.dumps(conv_index, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        conv_index_path.write_text(json.dumps(merged_conv_index, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         artifacts.append({"remotePath": "conversations-index.json", "localPath": str(conv_index_path)})
         for exp in conv_index.get("exported") or []:
             artifacts.append({
@@ -382,19 +440,13 @@ def prepare_push(
             new_hashes[f"conv:{cid}"] = entry["fingerprint"]
         conv_summary = {
             "exportedCount": len(conv_index.get("exported") or []),
-            "totalIndexed": len(conv_index.get("conversations") or {}),
+            "totalIndexed": len(merged_convs),
         }
 
     # Tombstones & merged_items_manifest already computed before packing config-bundle.tar.gz
-    prev_secrets_bundle = paths.staging_pull_dir / SECRETS_BUNDLE_FILENAME
-    if not prev_secrets_bundle.exists() and sync_config.get("transport") == "drive-folder" and sync_config.get("driveFolderPath"):
-        cand_sb = (
-            Path(sync_config["driveFolderPath"]).expanduser()
-            / (sync_config.get("driveRootName") or "AntigravitySync")
-            / SECRETS_BUNDLE_FILENAME
-        )
-        if cand_sb.exists():
-            prev_secrets_bundle = cand_sb
+    prev_secrets_bundle = remote_cache_dir / SECRETS_BUNDLE_FILENAME
+    if not prev_secrets_bundle.exists() and remote_cache_dir != paths.staging_pull_dir:
+        prev_secrets_bundle = paths.staging_pull_dir / SECRETS_BUNDLE_FILENAME
 
     secrets_res = build_secrets_bundle(
         paths,
@@ -445,6 +497,7 @@ def prepare_push(
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(item["localPath"], dst)
         sync_config["lastPushAt"] = utc_now_iso()
+        sync_config["lastSyncedTransport"] = transport
         sync_config["lastSyncedHashes"] = new_hashes
         sync_config["knownSyncedItems"] = known_after_push
         sync_config["pendingRemoteDeletes"] = {}
@@ -506,6 +559,7 @@ def mark_pushed(
         except Exception:
             pass
     sync_config["lastPushAt"] = utc_now_iso()
+    sync_config["lastSyncedTransport"] = str(sync_config.get("transport") or "gdrive-cli")
     sync_config["pendingRemoteDeletes"] = {}
     sync_config["pendingDeviceRemovals"] = []
     save_sync_config(paths, sync_config)
@@ -529,9 +583,9 @@ def plan_pull(
     remote_conv_index_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Compute which bundles and shared-project conversations need to be downloaded."""
-    pull_dir = paths.staging_pull_dir
-    if sync_config.get("transport") == "drive-folder" and sync_config.get("driveFolderPath"):
-        pull_dir = Path(sync_config["driveFolderPath"]).expanduser() / (sync_config.get("driveRootName") or "AntigravitySync")
+    pull_dir = resolve_remote_cache_dir(paths, sync_config)
+    if not remote_meta_path and not (pull_dir / "sync-meta.json").exists() and pull_dir != paths.staging_pull_dir:
+        pull_dir = paths.staging_pull_dir
 
     meta_file = Path(remote_meta_path) if remote_meta_path else (pull_dir / "sync-meta.json")
     if not meta_file.exists():
@@ -548,15 +602,19 @@ def plan_pull(
     skipped_unmatched_projects: set[str] = set()
     skipped_excluded_projects: set[str] = set()
     excluded_projects = set(str(x) for x in (sync_config.get("excludedProjects") or []))
+    modules = sync_config.get("modules") or {}
+    include_proj = bool(modules.get("conversations", True))
+    include_global = bool(modules.get("globalConversations", True))
 
-    if conv_file.exists() and (sync_config.get("modules") or {}).get("conversations", True):
+    if conv_file.exists() and (include_proj or include_global):
         conv_idx = json.loads(conv_file.read_text(encoding="utf-8"))
-        include_global = bool((sync_config.get("modules") or {}).get("globalConversations", True))
         for cid, entry in (conv_idx.get("conversations") or {}).items():
             pid = entry.get("canonicalProjectId", "_global")
             if pid == "_global":
                 if include_global:
                     conv_downloads.append(entry["archiveRel"])
+            elif not include_proj:
+                continue
             elif pid in excluded_projects:
                 skipped_excluded_projects.add(pid)
             elif pid in shared_cids or pid in local_projects:
@@ -594,10 +652,8 @@ def apply_pull(
     """Apply downloaded bundles with automatic snapshot, 3-way merge, conflict preservation, and dep install."""
     if staging_dir:
         pull_dir = Path(staging_dir).expanduser()
-    elif sync_config.get("transport") == "drive-folder" and sync_config.get("driveFolderPath"):
-        pull_dir = Path(sync_config["driveFolderPath"]).expanduser() / (sync_config.get("driveRootName") or "AntigravitySync")
     else:
-        pull_dir = paths.staging_pull_dir
+        pull_dir = resolve_remote_cache_dir(paths, sync_config)
 
     if not pull_dir.exists():
         return {"ok": False, "error": f"Pull staging directory does not exist: {pull_dir}"}
@@ -724,7 +780,7 @@ def apply_pull(
     local_projects = discover_local_projects(paths, sync_config)
     conv_results: list[dict[str, Any]] = []
     conv_root = pull_dir / "conversations"
-    if modules.get("conversations", True) and conv_root.exists():
+    if (modules.get("conversations", True) or modules.get("globalConversations", True)) and conv_root.exists():
         for arc in sorted(conv_root.rglob("*.tar.gz")):
             res = import_conversation_archive(paths, sync_config, arc, local_projects, dry_run=dry_run)
             conv_results.append(res)

@@ -114,6 +114,9 @@ def export_eligible_conversations(
     sync_config: dict[str, Any],
     staging_conv_dir: Path,
     include_global: bool = True,
+    include_projects: bool = True,
+    remote_mirror_dir: Path | None = None,
+    force_export: bool = False,
 ) -> dict[str, Any]:
     """Export changed conversations into per-conversation .tar.gz archives and return index."""
     staging_conv_dir.mkdir(parents=True, exist_ok=True)
@@ -130,8 +133,11 @@ def export_eligible_conversations(
         canon_pid = item["canonicalProjectId"]
         if canon_pid == "_global" and not include_global:
             continue
-        if canon_pid != "_global" and canon_pid in excluded_projects:
-            continue
+        if canon_pid != "_global":
+            if not include_projects:
+                continue
+            if canon_pid in excluded_projects:
+                continue
 
         conv_db = paths.conversations_dir / f"{cid}.db"
         if not conv_db.exists():
@@ -156,7 +162,10 @@ def export_eligible_conversations(
             "fingerprint": conv_fp,
         }
 
-        if prev_hashes.get(f"conv:{cid}") == conv_fp and archive_path.exists():
+        missing_in_mirror = bool(remote_mirror_dir is not None and not (remote_mirror_dir / archive_rel).exists())
+        if not force_export and prev_hashes.get(f"conv:{cid}") == conv_fp and archive_path.exists():
+            if missing_in_mirror:
+                exported_files.append({"conversationId": cid, "archiveRel": archive_rel, "fingerprint": conv_fp})
             continue
 
         with tempfile.TemporaryDirectory() as tmp_dir:
@@ -266,6 +275,8 @@ def import_conversation_archive(
                 return {"conversationId": cid, "action": "skipped_global_disabled", "canonicalProjectId": canon_pid}
             target_ws_uris = ""
         else:
+            if not (sync_config.get("modules") or {}).get("conversations", True):
+                return {"conversationId": cid, "action": "skipped_project_convs_disabled", "canonicalProjectId": canon_pid}
             excluded_projects = set(str(x) for x in (sync_config.get("excludedProjects") or []))
             if canon_pid in excluded_projects:
                 return {"conversationId": cid, "action": "skipped_project_excluded", "canonicalProjectId": canon_pid}
@@ -306,19 +317,26 @@ def import_conversation_archive(
                 "stepCount": remote_steps,
             }
 
-        # Apply files atomically
+        # Apply files atomically (gracefully skip if conversation DB is actively locked on Windows)
         paths.conversations_dir.mkdir(parents=True, exist_ok=True)
         conv_dst = paths.conversations_dir / f"{cid}.db"
         conv_member = tar.getmember("conversation.db")
         tmp_db = conv_dst.with_name(f"{cid}.db.agy-sync.tmp")
         with tar.extractfile(conv_member) as src_f, open(tmp_db, "wb") as dst_f:
             shutil.copyfileobj(src_f, dst_f)
-        os.replace(tmp_db, conv_dst)
+        try:
+            os.replace(tmp_db, conv_dst)
+        except OSError:
+            tmp_db.unlink(missing_ok=True)
+            return {"conversationId": cid, "action": "skipped_locked", "canonicalProjectId": canon_pid}
 
         for wal_ext in (".db-wal", ".db-shm"):
             wal_file = paths.conversations_dir / f"{cid}{wal_ext}"
             if wal_file.exists():
-                wal_file.unlink(missing_ok=True)
+                try:
+                    wal_file.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
         for member in tar.getmembers():
             if not is_safe_tar_member(member):

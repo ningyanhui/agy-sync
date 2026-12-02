@@ -16,7 +16,7 @@ from typing import Any
 
 from .config_store import save_sync_config, utc_now_iso
 from .merge_engine import sha256_bytes
-from .paths import SyncPaths, current_os_name, safe_join
+from .paths import SyncPaths, current_os_name, resolve_remote_cache_dir, safe_join
 from .secrets_filter import is_excluded
 from .snapshots import create_snapshot
 
@@ -645,10 +645,10 @@ def apply_secrets_bundle(
 
 def _load_remote_secrets_index(paths: SyncPaths, sync_config: dict[str, Any], remote_meta: dict[str, Any] | None) -> dict[str, Any]:
     if remote_meta is None:
-        pull_dir = paths.staging_pull_dir
-        if sync_config.get("transport") == "drive-folder" and sync_config.get("driveFolderPath"):
-            pull_dir = Path(sync_config["driveFolderPath"]).expanduser() / (sync_config.get("driveRootName") or "AntigravitySync")
+        pull_dir = resolve_remote_cache_dir(paths, sync_config)
         mf = pull_dir / "sync-meta.json"
+        if not mf.exists() and pull_dir != paths.staging_pull_dir:
+            mf = paths.staging_pull_dir / "sync-meta.json"
         if mf.exists():
             try:
                 remote_meta = json.loads(mf.read_text(encoding="utf-8"))

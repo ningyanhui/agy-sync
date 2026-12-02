@@ -8,6 +8,7 @@ import re
 import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 
 def current_os_name() -> str:
@@ -104,6 +105,19 @@ class SyncPaths:
     @property
     def staging_pull_dir(self) -> Path:
         return self.plugin_data_dir / "staging" / "pull"
+
+
+def resolve_remote_cache_dir(paths: SyncPaths, sync_config: dict[str, Any]) -> Path:
+    """Return the active local directory containing remote sync artifacts for the configured transport."""
+    transport = str(sync_config.get("transport") or "gdrive-cli")
+    root_name = str(sync_config.get("driveRootName") or "AntigravitySync")
+    if transport == "drive-folder" and sync_config.get("driveFolderPath"):
+        return Path(str(sync_config["driveFolderPath"])).expanduser() / root_name
+    if transport == "git-repo":
+        git_root = paths.plugin_data_dir / "git-sync-repo" / root_name
+        if git_root.exists():
+            return git_root
+    return paths.staging_pull_dir
 
 
 def path_to_file_uri(local_path: str | Path, os_name: str | None = None) -> str:

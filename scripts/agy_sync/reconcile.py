@@ -12,7 +12,7 @@ from typing import Any
 
 from .config_store import save_sync_config, utc_now_iso
 from .deps_provisioner import is_marketplace_plugin_entry
-from .paths import SyncPaths, is_safe_tar_member, safe_join
+from .paths import SyncPaths, is_safe_tar_member, resolve_remote_cache_dir, safe_join
 from .secrets_filter import is_excluded
 from .snapshots import create_snapshot
 
@@ -277,12 +277,10 @@ def compute_local_tombstones(
 
 
 def _load_remote_meta(paths: SyncPaths, sync_config: dict[str, Any]) -> dict[str, Any]:
-    pull_dir = paths.staging_pull_dir
-    if sync_config.get("transport") == "drive-folder" and sync_config.get("driveFolderPath"):
-        pull_dir = Path(sync_config["driveFolderPath"]).expanduser() / (
-            sync_config.get("driveRootName") or "AntigravitySync"
-        )
+    pull_dir = resolve_remote_cache_dir(paths, sync_config)
     meta_file = pull_dir / "sync-meta.json"
+    if not meta_file.exists() and pull_dir != paths.staging_pull_dir:
+        meta_file = paths.staging_pull_dir / "sync-meta.json"
     if not meta_file.exists():
         return {}
     try:
@@ -489,12 +487,10 @@ def resolve_item_conflict(
 
     if staging_dir:
         pull_dir = Path(staging_dir).expanduser()
-    elif sync_config.get("transport") == "drive-folder" and sync_config.get("driveFolderPath"):
-        pull_dir = Path(sync_config["driveFolderPath"]).expanduser() / (
-            sync_config.get("driveRootName") or "AntigravitySync"
-        )
     else:
-        pull_dir = paths.staging_pull_dir
+        pull_dir = resolve_remote_cache_dir(paths, sync_config)
+        if not (pull_dir / "config-bundle.tar.gz").exists() and pull_dir != paths.staging_pull_dir:
+            pull_dir = paths.staging_pull_dir
 
     cfg_bundle = pull_dir / "config-bundle.tar.gz"
     if not cfg_bundle.exists():
