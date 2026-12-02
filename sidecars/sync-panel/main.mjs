@@ -102,6 +102,8 @@ for (const [route, action] of [
   ['/api/add-project-root', 'add_project_root'],
   ['/api/remove-project-root', 'remove_project_root'],
   ['/api/sync-now', 'sync_now'],
+  ['/api/sync-progress', 'sync_progress'],
+  ['/api/clear-progress', 'clear_progress'],
   ['/api/oauth-save-client', 'oauth_save_client'],
   ['/api/oauth-start', 'oauth_start'],
   ['/api/oauth-logout', 'oauth_logout'],
@@ -110,7 +112,7 @@ for (const [route, action] of [
   ['/api/rollback', 'rollback'],
 ]) {
   app.api(route, async (data = {}) => await callBridge(action, data), 'POST');
-  if (route === '/api/state' || route === '/api/deps-check') {
+  if (route === '/api/state' || route === '/api/deps-check' || route === '/api/sync-progress') {
     app.api(route, async (data = {}) => await callBridge(action, data), 'GET');
   }
 }

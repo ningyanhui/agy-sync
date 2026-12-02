@@ -27,6 +27,7 @@ from .merge_engine import (
     sha256_bytes,
 )
 from .paths import SyncPaths, is_safe_tar_member, safe_join
+from .progress import update_progress
 from .project_matcher import compute_shared_projects, discover_local_projects
 from .reconcile import (
     build_local_items_manifest,
@@ -251,6 +252,7 @@ def prepare_push(
         except Exception:
             portable_cfg = {}
 
+    update_progress(paths, stage="pack_push", percent=70, detail="Packing local configuration and skills...")
     deps_manifest = build_dependencies_manifest(paths, sync_config)
     config_bundle_path = staging / "config-bundle.tar.gz"
     cfg_hashes = _write_tar_from_files(
@@ -407,6 +409,7 @@ def mark_pushed(
             pass
     sync_config["lastPushAt"] = utc_now_iso()
     save_sync_config(paths, sync_config)
+    update_progress(paths, stage="upload_push", percent=98, detail="Recorded push completion.")
     return {"ok": True, "lastPushAt": sync_config["lastPushAt"], "driveRootFolderId": sync_config["driveRootFolderId"]}
 
 
@@ -425,6 +428,7 @@ def plan_pull(
     if not meta_file.exists():
         return {"ok": False, "error": f"Remote sync-meta.json not found at {meta_file}"}
 
+    update_progress(paths, stage="pull_download", percent=28, detail="Planning pull changes...")
     meta = json.loads(meta_file.read_text(encoding="utf-8"))
     local_projects = discover_local_projects(paths, sync_config)
     shared_cids = compute_shared_projects(local_projects, meta.get("devices") or {}, sync_config["deviceId"])
@@ -482,6 +486,7 @@ def apply_pull(
     if not pull_dir.exists():
         return {"ok": False, "error": f"Pull staging directory does not exist: {pull_dir}"}
 
+    update_progress(paths, stage="apply_pull", percent=50, detail="Merging remote files and dependencies...")
     meta: dict[str, Any] = {}
     meta_file = pull_dir / "sync-meta.json"
     if meta_file.exists():

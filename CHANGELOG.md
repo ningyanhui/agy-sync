@@ -2,6 +2,15 @@
 
 All notable changes to `agy-sync` are documented in this file.
 
+## [1.2.0] - 2026-12-02
+
+### Added
+- **In-Panel Live Progress Bar**: Clicking **Sync Now** now displays an animated 5-stage progress card (`Connect` -> `Download` -> `Merge` -> `Pack` -> `Upload`) with percentage and live detail right inside the control panel (`/api/sync-progress`, `/api/clear-progress`).
+- **Background Worker & Single-Flight Lock**: Added detached `sync_worker.py` + `progress.py` (`sync-progress.json` with 300s stale-lock auto-expiry) so `gdrive-api` and `drive-folder` modes run purely in the background without opening chat conversations or spawning duplicate runs on rapid clicks.
+
+### Changed
+- Removed the **View Sync Chat** (`toggleConversation`) button from the panel banner so syncing stays inside the control panel.
+
 ## [1.1.0] - 2026-12-02
 
 ### Added

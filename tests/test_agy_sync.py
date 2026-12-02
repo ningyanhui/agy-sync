@@ -714,6 +714,60 @@ class TestAgySync(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_progress_tracking_and_single_flight_lock(self) -> None:
+        from agy_sync.progress import clear_progress, read_progress, update_progress
+        import panel_bridge
+
+        with tempfile.TemporaryDirectory() as td:
+            paths = SyncPaths.discover(home_dir=Path(td) / "home")
+            p0 = read_progress(paths)
+            self.assertFalse(p0["running"])
+            self.assertEqual(p0["stage"], "idle")
+
+            p1 = update_progress(
+                paths,
+                running=True,
+                transport="gdrive-api",
+                stage="pull_download",
+                percent=35,
+                detail="Downloading bundles...",
+                started_at="2026-12-02T00:00:00Z",
+            )
+            self.assertTrue(p1["running"])
+            self.assertEqual(p1["percent"], 35)
+
+            # Single-flight lock: sync_now while running must return alreadyRunning=True
+            res_lock = panel_bridge.dispatch("sync_now", {}, paths=paths)
+            self.assertTrue(res_lock["ok"])
+            self.assertTrue(res_lock["alreadyRunning"])
+            self.assertEqual(res_lock["progress"]["stage"], "pull_download")
+
+            # sync_progress & clear_progress actions
+            res_prog = panel_bridge.dispatch("sync_progress", {}, paths=paths)
+            self.assertTrue(res_prog["progress"]["running"])
+
+            # Stale lock auto-expiry when updatedAt is old
+            update_progress(
+                paths,
+                running=True,
+                stage="connect_remote",
+                percent=10,
+                started_at="2020-01-01T00:00:00Z",
+            )
+            # Force updatedAt into the past
+            prog_file = paths.plugin_data_dir / "sync-progress.json"
+            data = json.loads(prog_file.read_text(encoding="utf-8"))
+            data["updatedAt"] = "2020-01-01T00:00:00Z"
+            prog_file.write_text(json.dumps(data), encoding="utf-8")
+
+            expired = read_progress(paths, stale_seconds=60)
+            self.assertFalse(expired["running"])
+            self.assertEqual(expired["stage"], "error")
+
+            cleared = clear_progress(paths)
+            self.assertFalse(cleared["running"])
+            self.assertEqual(cleared["stage"], "idle")
+
 
 if __name__ == "__main__":
     unittest.main()

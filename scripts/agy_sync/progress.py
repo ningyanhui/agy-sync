@@ -1,0 +1,158 @@
+"""Atomic sync progress persistence and single-flight lock helpers."""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from .config_store import utc_now_iso
+from .paths import SyncPaths
+
+PROGRESS_FILENAME = "sync-progress.json"
+STALE_LOCK_SECONDS = 300
+
+
+def _read_json_if_exists(path: Path, default: Any = None) -> Any:
+    if not path.exists():
+        return default
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return default
+
+
+def _atomic_write_json(path: Path, obj: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(obj, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def progress_file_path(paths: SyncPaths) -> Path:
+    return paths.plugin_data_dir / PROGRESS_FILENAME
+
+
+def _default_progress() -> dict[str, Any]:
+    return {
+        "running": False,
+        "transport": "",
+        "stage": "idle",
+        "percent": 0,
+        "detail": "",
+        "startedAt": "",
+        "updatedAt": "",
+        "finishedAt": "",
+        "summary": None,
+        "error": None,
+        "pid": None,
+    }
+
+
+def _parse_iso_ts(value: str) -> float | None:
+    if not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        return None
+
+
+def _pid_is_alive(pid: int | None) -> bool:
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def read_progress(paths: SyncPaths, stale_seconds: int = STALE_LOCK_SECONDS) -> dict[str, Any]:
+    """Read current sync progress, auto-clearing stale running locks."""
+    path = progress_file_path(paths)
+    raw = _read_json_if_exists(path, None)
+    if not isinstance(raw, dict):
+        return _default_progress()
+
+    state = _default_progress()
+    state.update(raw)
+    if state.get("running"):
+        updated_ts = _parse_iso_ts(str(state.get("updatedAt") or state.get("startedAt") or ""))
+        now_ts = time.time()
+        is_stale = updated_ts is not None and (now_ts - updated_ts) > stale_seconds
+        pid = state.get("pid")
+        pid_dead = isinstance(pid, int) and pid > 0 and not _pid_is_alive(pid)
+        if is_stale or pid_dead:
+            state["running"] = False
+            state["stage"] = "error"
+            if not state.get("error"):
+                state["error"] = (
+                    "Sync lock expired after inactivity." if is_stale else "Background sync worker exited unexpectedly."
+                )
+            state["finishedAt"] = utc_now_iso()
+            state["updatedAt"] = state["finishedAt"]
+            _atomic_write_json(path, state)
+    return state
+
+
+def update_progress(
+    paths: SyncPaths,
+    *,
+    running: bool | None = None,
+    transport: str | None = None,
+    stage: str | None = None,
+    percent: int | None = None,
+    detail: str | None = None,
+    started_at: str | None = None,
+    finished_at: str | None = None,
+    summary: Any = ...,
+    error: str | None = ...,
+    pid: int | None = ...,
+) -> dict[str, Any]:
+    """Atomically update sync-progress.json and return the updated state."""
+    path = progress_file_path(paths)
+    current = _read_json_if_exists(path, None)
+    state = _default_progress()
+    if isinstance(current, dict):
+        state.update(current)
+
+    now = utc_now_iso()
+    if running is not None:
+        state["running"] = bool(running)
+    if transport is not None:
+        state["transport"] = transport
+    if stage is not None:
+        state["stage"] = stage
+    if percent is not None:
+        state["percent"] = max(0, min(100, int(percent)))
+    if detail is not None:
+        state["detail"] = detail
+    if started_at is not None:
+        state["startedAt"] = started_at
+    elif state.get("running") and not state.get("startedAt"):
+        state["startedAt"] = now
+    if finished_at is not None:
+        state["finishedAt"] = finished_at
+    if summary is not ...:
+        state["summary"] = summary
+    if error is not ...:
+        state["error"] = error
+    if pid is not ...:
+        state["pid"] = pid
+    state["updatedAt"] = now
+    _atomic_write_json(path, state)
+    return state
+
+
+def clear_progress(paths: SyncPaths) -> dict[str, Any]:
+    """Reset progress state to idle."""
+    state = _default_progress()
+    _atomic_write_json(progress_file_path(paths), state)
+    return state

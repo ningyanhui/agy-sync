@@ -226,8 +226,9 @@ const ROUTE_TO_ACTION = {
   '/api/bind-project': 'bind_project',
   '/api/unbind-project': 'unbind_project',
   '/api/toggle-project': 'toggle_project',
-  '/api/add-project-root': 'add_project_root',
-  '/api/remove-project-root': 'remove_project_root',
+  '/api/sync-now': 'sync_now',
+  '/api/sync-progress': 'sync_progress',
+  '/api/clear-progress': 'clear_progress',
   '/api/sync-now': 'sync_now',
   '/api/oauth-save-client': 'oauth_save_client',
   '/api/oauth-start': 'oauth_start',
@@ -407,9 +408,123 @@ function renderState(state) {
   recBadge.textContent = String(alertTotal);
   recBadge.classList.toggle('hidden', alertTotal === 0);
 
+  renderProgressCard(state.progress);
+  if (state.progress?.running) {
+    startProgressPolling();
+  }
   renderReconcile(rec);
   renderProjects(state);
   renderDepsAndSnapshots(state.dependencies || {}, state.snapshots || []);
+}
+
+const SYNC_STAGES = [
+  { key: 'connect_remote', zh: '连接云端', en: 'Connect' },
+  { key: 'pull_download', zh: '拉取下载', en: 'Download' },
+  { key: 'apply_pull', zh: '应用合并', en: 'Merge' },
+  { key: 'pack_push', zh: '打包变更', en: 'Pack' },
+  { key: 'upload_push', zh: '上传完成', en: 'Upload' },
+];
+
+let syncProgressTimer = null;
+
+function stopProgressPolling() {
+  if (syncProgressTimer) {
+    clearInterval(syncProgressTimer);
+    syncProgressTimer = null;
+  }
+}
+
+function renderProgressCard(progress) {
+  const area = document.getElementById('syncProgressArea');
+  const syncBtn = document.getElementById('syncNowBtn');
+  if (!area) return;
+
+  if (!progress || (!progress.running && (!progress.stage || progress.stage === 'idle'))) {
+    area.innerHTML = '';
+    area.classList.add('hidden');
+    if (syncBtn) {
+      syncBtn.disabled = false;
+      syncBtn.textContent = t('syncNow');
+    }
+    return;
+  }
+
+  const zh = activeLang() === 'zh';
+  const isRunning = Boolean(progress.running);
+  const isError = progress.stage === 'error' || Boolean(progress.error);
+  const isDone = !isRunning && progress.stage === 'done' && !isError;
+  const pct = Math.max(0, Math.min(100, Number(progress.percent || 0)));
+
+  if (syncBtn) {
+    syncBtn.disabled = isRunning;
+    syncBtn.textContent = isRunning ? t('syncing') : t('syncNow');
+  }
+
+  const stageIdxMap = new Map(SYNC_STAGES.map((s, i) => [s.key, i]));
+  const curIdx = isDone ? SYNC_STAGES.length : (stageIdxMap.get(progress.stage) ?? 0);
+
+  let title = zh ? '正在执行 Google Drive 双向同步...' : 'Syncing with Google Drive...';
+  if (isDone) title = zh ? 'Google Drive 双向同步已完成' : 'Google Drive sync completed';
+  else if (isError) title = zh ? '同步失败' : 'Sync failed';
+
+  const cardCls = `progress-card${isDone ? ' done' : ''}${isError ? ' error' : ''}`;
+  const fillCls = `progress-fill${isRunning ? ' running' : ''}${isError ? ' error' : ''}`;
+  const detailText = progress.error || progress.detail || '';
+
+  area.classList.remove('hidden');
+  area.innerHTML = `
+    <div class="${cardCls}">
+      <div class="progress-header">
+        <div class="progress-title">${escapeHtml(title)}</div>
+        <div class="progress-meta">
+          <span class="progress-pct">${pct}%</span>
+          ${!isRunning ? `<button id="dismissProgressBtn" class="progress-close" title="Close">×</button>` : ''}
+        </div>
+      </div>
+      <div class="progress-track">
+        <div class="${fillCls}" style="width: ${pct}%;"></div>
+      </div>
+      <div class="progress-stages">
+        ${SYNC_STAGES.map((st, idx) => {
+          let cls = 'progress-stage';
+          if (isDone || idx < curIdx) cls += ' done';
+          else if (idx === curIdx) cls += isError ? ' error' : ' active';
+          return `<div class="${cls}">${escapeHtml(zh ? st.zh : st.en)}</div>`;
+        }).join('')}
+      </div>
+      ${detailText ? `<div class="progress-detail">${escapeHtml(detailText)}</div>` : ''}
+    </div>
+  `;
+
+  if (!isRunning) {
+    document.getElementById('dismissProgressBtn')?.addEventListener('click', async () => {
+      try {
+        await api('/api/clear-progress', {});
+      } catch {}
+      renderProgressCard(null);
+    });
+  }
+}
+
+function startProgressPolling() {
+  if (syncProgressTimer) return;
+  syncProgressTimer = setInterval(async () => {
+    try {
+      const res = await api('/api/sync-progress');
+      const prog = res?.progress;
+      renderProgressCard(prog);
+      if (!prog?.running) {
+        stopProgressPolling();
+        await loadAll();
+        const zh = activeLang() === 'zh';
+        if (prog?.error) {
+          showToast(prog.error);
+        } else if (prog?.stage === 'done') {
+          showToast(zh ? '双向同步已完成' : 'Sync completed');
+        }
+      }
+    } catch {}
+  }, 600);
 }
 
 function renderReconcile(rec) {
@@ -863,44 +978,32 @@ document.getElementById('syncNowBtn').addEventListener('click', async () => {
   const zh = activeLang() === 'zh';
   try {
     const res = await api('/api/sync-now', {});
-    if (res.actionResult?.mode === 'gdrive-api') {
-      renderState(res);
-      const uploaded = res.actionResult?.push?.uploadedCount ?? 0;
-      const snap = res.actionResult?.pull?.snapshotId || '';
-      showBanner(
-        `<strong>${zh ? 'Google Drive 直连双向同步已完成' : 'Direct Google Drive two-way sync completed'}</strong>
-         <div class="row-sub">${zh ? `已推送 ${uploaded} 个变更包` : `Uploaded ${uploaded} artifact(s)`}${snap ? ` · Snapshot: ${escapeHtml(snap)}` : ''}</div>`,
-        'ok'
-      );
-      showToast(zh ? '双向同步已完成' : 'Sync completed');
+    if (res.alreadyRunning) {
+      renderProgressCard(res.progress);
+      startProgressPolling();
+      showToast(zh ? '同步正在进行中...' : 'Sync is already running...');
       return;
     }
-    if (res.actionResult?.mode === 'drive-folder') {
-      renderState(res);
-      showToast(zh ? '双向同步已完成' : 'Sync completed');
+
+    if (res.started && (res.mode === 'gdrive-api' || res.mode === 'drive-folder')) {
+      renderProgressCard(res.progress);
+      startProgressPolling();
+      showToast(zh ? '已开始后台双向同步' : 'Started background sync');
       return;
     }
 
     if (res.triggered) {
-      const openBtn = res.conversationId && window.sidecar?.ui?.toggleConversation
-        ? `<button id="openSyncConvBtn" class="btn primary">${zh ? '查看同步进度' : 'View Sync Chat'}</button>`
-        : '';
+      renderProgressCard(res.progress);
       showBanner(
         `<div class="card-head" style="align-items:center;">
           <div>
-            <strong>${zh ? '已自动发起 Google Drive 双向同步任务' : 'Started Google Drive sync task'}</strong>
-            <div class="row-sub">${zh ? '后台 Agent 正在执行拉取、依赖检查与推送，稍后可点右上角 ↻ 刷新状态。' : 'Agent is running pull, dependency check & push in a dedicated conversation.'}</div>
+            <strong>${zh ? '已发起 Google Drive 双向同步任务' : 'Started Google Drive sync task'}</strong>
+            <div class="row-sub">${zh ? '建议在下方连接方式切换为「Google Drive 直连 API」，即可纯后台运行并显示实时进度条，完全无需会话。' : 'Switch Transport Mode to Direct Google Drive API below for pure background sync without conversations.'}</div>
           </div>
-          ${openBtn}
         </div>`,
         'ok'
       );
-      if (openBtn) {
-        document.getElementById('openSyncConvBtn')?.addEventListener('click', () => {
-          window.sidecar.ui.toggleConversation(res.conversationId);
-        });
-      }
-      showToast(zh ? '已自动发起同步任务' : 'Sync task started');
+      showToast(zh ? '已发起同步任务' : 'Sync task started');
       return;
     }
 

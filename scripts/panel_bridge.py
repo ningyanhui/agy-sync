@@ -16,15 +16,15 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 from agy_sync.bundle_sync import apply_pull, prepare_push, scan_local_state  # noqa: E402
-from agy_sync.config_store import load_sync_config, save_sync_config  # noqa: E402
+from agy_sync.config_store import load_sync_config, save_sync_config, utc_now_iso  # noqa: E402
 from agy_sync.deps_provisioner import check_dependencies, install_dependencies  # noqa: E402
 from agy_sync.gdrive_api import (  # noqa: E402
     clear_oauth_tokens,
     oauth_status,
-    run_direct_gdrive_sync,
     save_oauth_client,
 )
 from agy_sync.paths import SyncPaths  # noqa: E402
+from agy_sync.progress import clear_progress, read_progress, update_progress  # noqa: E402
 from agy_sync.project_matcher import build_projects_view, discover_local_projects, inspect_local_project  # noqa: E402
 from agy_sync.reconcile import (  # noqa: E402
     reconcile_inventory,
@@ -46,6 +46,7 @@ def _build_state(paths: SyncPaths) -> dict[str, Any]:
         "status": status,
         "config": cfg,
         "oauth": oauth_status(paths),
+        "progress": read_progress(paths),
         "reconciliation": reconciliation,
         "projects": status.get("localProjects", []),
         "projectsView": build_projects_view(paths, cfg),
@@ -222,41 +223,114 @@ def dispatch(action: str, args: dict[str, Any], paths: SyncPaths | None = None) 
         save_sync_config(paths, cfg)
         return _build_state(paths)
 
+    if action == "sync_progress":
+        return {"ok": True, "progress": read_progress(paths)}
+
+    if action == "clear_progress":
+        return {"ok": True, "progress": clear_progress(paths)}
+
     if action == "sync_now":
         transport = cfg.get("transport", "gdrive-cli")
         drive_folder = (cfg.get("driveFolderPath") or "").strip()
-        if transport == "gdrive-api":
-            if not oauth_status(paths).get("authorized"):
-                return {"ok": False, "error": "Google Drive OAuth is not authorized yet. Please save Client ID and sign in first."}
-            sync_res = run_direct_gdrive_sync(paths, cfg)
-            state = _build_state(paths)
-            state["actionResult"] = sync_res
-            return state
-        if transport == "drive-folder" and drive_folder:
-            root_dst = Path(drive_folder).expanduser() / (cfg.get("driveRootName") or "AntigravitySync")
-            pull_res = None
-            if (root_dst / "sync-meta.json").exists():
-                pull_res = apply_pull(paths, cfg, dry_run=False, auto_install_deps=True)
-            cfg = load_sync_config(paths)
-            push_res = prepare_push(paths, cfg)
-            state = _build_state(paths)
-            state["actionResult"] = {
+        cur_prog = read_progress(paths)
+        if cur_prog.get("running"):
+            return {
                 "ok": True,
-                "mode": "drive-folder",
-                "pull": pull_res,
-                "push": push_res,
+                "alreadyRunning": True,
+                "mode": cur_prog.get("transport") or transport,
+                "progress": cur_prog,
             }
-            return state
+
+        if transport in ("gdrive-api", "drive-folder"):
+            if transport == "gdrive-api" and not oauth_status(paths).get("authorized"):
+                return {
+                    "ok": False,
+                    "error": "Google Drive OAuth is not authorized yet. Please save Client ID and sign in first.",
+                }
+            if transport == "drive-folder" and not drive_folder:
+                return {"ok": False, "error": "Drive folder path is not configured."}
+
+            prog = update_progress(
+                paths,
+                running=True,
+                transport=transport,
+                stage="connect_remote",
+                percent=5,
+                detail="Starting background sync...",
+                started_at=utc_now_iso(),
+                finished_at="",
+                summary=None,
+                error=None,
+                pid=None,
+            )
+            worker = SCRIPTS_DIR / "sync_worker.py"
+            popen_kwargs: dict[str, Any] = {
+                "stdin": subprocess.DEVNULL,
+                "stdout": subprocess.DEVNULL,
+                "stderr": subprocess.DEVNULL,
+                "close_fds": True,
+            }
+            if os.name == "nt":
+                popen_kwargs["creationflags"] = (
+                    subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
+                )
+            else:
+                popen_kwargs["start_new_session"] = True
+            cmd = [
+                sys.executable,
+                str(worker),
+                "--home-dir",
+                str(paths.home_dir),
+                "--plugin-data-dir",
+                str(paths.plugin_data_dir),
+                "--transport",
+                transport,
+            ]
+            proc = subprocess.Popen(cmd, **popen_kwargs)
+            prog = update_progress(paths, pid=proc.pid)
+            return {
+                "ok": True,
+                "started": True,
+                "mode": transport,
+                "progress": prog,
+            }
+
         prompt = "请使用 agy-sync 技能立即与 Google Drive 执行一次完整双向同步（先拉取并应用更新、自动安装缺失依赖，再推送本机最新变更）。"
+        update_progress(
+            paths,
+            running=True,
+            transport="gdrive-cli",
+            stage="connect_remote",
+            percent=10,
+            detail="Triggering Antigravity agent sync...",
+            started_at=utc_now_iso(),
+            finished_at="",
+            summary=None,
+            error=None,
+            pid=None,
+        )
         trig = _trigger_sync_conversation(prompt)
+        if not trig.get("triggered"):
+            update_progress(
+                paths,
+                running=False,
+                stage="error",
+                percent=0,
+                detail=str(trig.get("error") or "Unable to start agent sync."),
+                finished_at=utc_now_iso(),
+                error=str(trig.get("error") or ""),
+                pid=None,
+            )
         return {
             "ok": True,
+            "started": bool(trig.get("triggered")),
             "mode": "gdrive-cli",
             "triggered": bool(trig.get("triggered")),
             "conversationId": str(trig.get("conversationId") or ""),
             "triggerError": str(trig.get("error") or ""),
             "requiresAgent": not bool(trig.get("triggered")),
             "prompt": prompt,
+            "progress": read_progress(paths),
         }
 
     if action == "oauth_save_client":

@@ -18,6 +18,7 @@ from typing import Any
 from .bundle_sync import apply_pull, mark_pushed, plan_pull, prepare_push
 from .config_store import load_sync_config, save_sync_config
 from .paths import SyncPaths
+from .progress import update_progress
 
 GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
@@ -394,6 +395,13 @@ def run_direct_gdrive_sync(
     client: GDriveApiClient | None = None,
 ) -> dict[str, Any]:
     """Run full two-way sync directly against Google Drive REST API v3."""
+    update_progress(
+        paths,
+        transport="gdrive-api",
+        stage="connect_remote",
+        percent=10,
+        detail="Connecting to Google Drive...",
+    )
     client = client or GDriveApiClient(paths)
     root_name = str(sync_config.get("driveRootName") or "AntigravitySync")
     root_id = str(sync_config.get("driveRootFolderId") or "").strip()
@@ -409,6 +417,12 @@ def run_direct_gdrive_sync(
 
     pull_res: dict[str, Any] | None = None
     if "sync-meta.json" in root_children:
+        update_progress(
+            paths,
+            stage="pull_download",
+            percent=22,
+            detail="Downloading remote metadata and bundles...",
+        )
         client.download_file(str(root_children["sync-meta.json"]["id"]), pull_dir / "sync-meta.json")
         if "conversations-index.json" in root_children:
             client.download_file(
@@ -420,21 +434,48 @@ def run_direct_gdrive_sync(
             if b_name in root_children:
                 client.download_file(str(root_children[b_name]["id"]), pull_dir / b_name)
 
-        for conv_rel in plan.get("conversationsToDownload") or []:
+        conv_list = plan.get("conversationsToDownload") or []
+        for idx, conv_rel in enumerate(conv_list, start=1):
             fid = _resolve_remote_file_id(client, root_id, conv_rel, root_children, folder_cache)
             if fid:
+                update_progress(
+                    paths,
+                    stage="pull_download",
+                    percent=28 + int(12 * idx / max(1, len(conv_list))),
+                    detail=f"Downloading conversation {idx}/{len(conv_list)}...",
+                )
                 client.download_file(fid, pull_dir / conv_rel)
 
+        update_progress(
+            paths,
+            stage="apply_pull",
+            percent=45,
+            detail="Applying remote updates locally...",
+        )
         pull_res = apply_pull(paths, sync_config, dry_run=False, auto_install_deps=True)
         sync_config = load_sync_config(paths)
 
+    update_progress(
+        paths,
+        stage="pack_push",
+        percent=65,
+        detail="Packing local changes for upload...",
+    )
     push_plan = prepare_push(paths, sync_config)
     remote_ids: dict[str, str] = dict(sync_config.get("remoteFileIds") or {})
     uploaded_count = 0
+    upload_items = push_plan.get("uploadPlan") or []
+    total_uploads = max(1, len(upload_items))
 
-    for item in push_plan.get("uploadPlan") or []:
+    for idx, item in enumerate(upload_items, start=1):
         rel = str(item["remotePath"]).replace("\\", "/")
         local_p = Path(item["localPath"])
+        update_progress(
+            paths,
+            stage="upload_push",
+            percent=72 + int(22 * idx / total_uploads),
+            detail=f"Uploading {rel} ({idx}/{total_uploads})...",
+        )
         if "/" in rel:
             parent_rel, fname = rel.rsplit("/", 1)
             parent_id = client.ensure_nested_folder(root_id, parent_rel, folder_cache=folder_cache)
@@ -452,6 +493,12 @@ def run_direct_gdrive_sync(
         remote_ids[rel] = new_id
         uploaded_count += 1
 
+    update_progress(
+        paths,
+        stage="upload_push",
+        percent=96,
+        detail="Finalizing sync metadata...",
+    )
     mark_pushed(paths, sync_config, drive_root_folder_id=root_id, remote_file_ids=remote_ids)
     return {
         "ok": True,
