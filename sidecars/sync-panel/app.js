@@ -82,29 +82,36 @@ const I18N = {
       synced: ['已同步', 'ok'],
       local_only: ['仅本机', 'muted'],
       remote_only: ['仅云端', 'warn'],
-      conflict: ['双端差异', 'warn'],
+      conflict: ['云端差异', 'warn'],
       remote_deleted: ['远端已删除', 'danger'],
       excluded: ['已排除', 'muted'],
     },
     projStatus: {
-      shared: ['双端共有 · 同步对话', 'ok'],
+      shared: ['多机共享 · 同步对话', 'ok'],
       local_only: ['仅本机', 'muted'],
       remote_only: ['仅云端设备', 'warn'],
     },
     delAlertTitle: (n) => `待确认的远端删除 (${n} 项)`,
-    delAlertHint: '以下项目曾同步过，但另一台设备已将其删除。确认后将先自动建快照再删除本机副本。',
+    delAlertHint: '以下项目曾同步过，但其他设备已将其删除。确认后将先自动建快照再删除本机副本。',
     keepLocal: '保留本机',
     confirmDelete: '确认同步删除',
-    confAlertTitle: (n) => `双端同名内容差异 (${n} 项)`,
-    confAlertHint: '两台电脑已有同名但内容不同的 Skill / Plugin / Rule，请选择保留哪一方。',
+    confAlertTitle: (n) => `云端同名内容差异 (${n} 项)`,
+    confAlertHint: '多台设备已有同名但内容不同的 Skill / Plugin / Rule，请选择保留哪一方。',
     useRemote: '采用云端',
+    devicesTitle: '已连接设备',
+    devicesHint: '支持 3 台及以上设备对等同步；可随时移除不再使用的旧设备。',
+    remoteDeleteBtn: '远端删除',
+    removeDeviceBtn: '从云端移除',
+    undoBtn: '撤销',
+    currentDeviceBadge: '当前设备',
+    pendingRemoveBadge: '待移除',
     transportGdriveApi: 'Google Drive 直连 API (OAuth 2.0，脱离对话)',
     modeGdriveApi: 'Google Drive 直连 API',
     oauthTitle: 'Google Drive 直连授权 (OAuth 2.0)',
     saveOAuth: '保存凭据',
     startOAuth: '浏览器授权登录',
     logoutOAuth: '退出授权',
-    oauthGuideSummary: '如何获取一次性的 Google OAuth Client ID？（两台电脑共用同一组）',
+    oauthGuideSummary: '如何获取一次性的 Google OAuth Client ID？（多台设备共用同一组）',
     oauthGuideBody: '1. 在 Google Cloud Console 启用 Google Drive API；2. OAuth 同意屏幕选 External 并添加自己为测试用户；3. 创建凭据 → OAuth 客户端 ID → 应用类型选「桌面应用 (Desktop app)」，将 Client ID 与 Secret 填入上方并点击「浏览器授权登录」。',
   },
   en: {
@@ -203,16 +210,23 @@ const I18N = {
     delAlertHint: 'These previously synced items were deleted on another device. Confirming creates a snapshot first.',
     keepLocal: 'Keep Local',
     confirmDelete: 'Confirm Delete',
-    confAlertTitle: (n) => `Two-Sided Conflicts (${n})`,
-    confAlertHint: 'Both devices modified these items. Choose which version to keep.',
+    confAlertTitle: (n) => `Cloud Conflicts (${n})`,
+    confAlertHint: 'Multiple devices modified these items. Choose which version to keep.',
     useRemote: 'Use Cloud',
+    devicesTitle: 'Connected Devices',
+    devicesHint: 'Supports 3+ peer devices; remove retired devices anytime.',
+    remoteDeleteBtn: 'Delete Remote',
+    removeDeviceBtn: 'Remove Device',
+    undoBtn: 'Undo',
+    currentDeviceBadge: 'This Device',
+    pendingRemoveBadge: 'Pending Removal',
     transportGdriveApi: 'Direct Google Drive API (OAuth 2.0, Standalone)',
     modeGdriveApi: 'Direct Google Drive API',
     oauthTitle: 'Direct Google Drive OAuth 2.0',
     saveOAuth: 'Save Credentials',
     startOAuth: 'Sign in with Google',
     logoutOAuth: 'Sign Out',
-    oauthGuideSummary: 'How to create a one-time Google OAuth Client ID (shared across both PCs)',
+    oauthGuideSummary: 'How to create a one-time Google OAuth Client ID (shared across all devices)',
     oauthGuideBody: '1. Enable Google Drive API in Google Cloud Console; 2. Set OAuth consent screen to External & add yourself as a Test User; 3. Create OAuth Client ID (Desktop app), paste Client ID & Secret above, and click Sign in with Google.',
   },
 };
@@ -229,6 +243,11 @@ const ROUTE_TO_ACTION = {
   '/api/sync-now': 'sync_now',
   '/api/sync-progress': 'sync_progress',
   '/api/clear-progress': 'clear_progress',
+  '/api/delete-remote-item': 'delete_remote_item',
+  '/api/cancel-remote-delete': 'cancel_remote_delete',
+  '/api/remove-device': 'remove_device',
+  '/api/cancel-device-removal': 'cancel_device_removal',
+  '/api/auto-sync-tick': 'auto_sync_tick',
   '/api/sync-now': 'sync_now',
   '/api/oauth-save-client': 'oauth_save_client',
   '/api/oauth-start': 'oauth_start',
@@ -412,9 +431,121 @@ function renderState(state) {
   if (state.progress?.running) {
     startProgressPolling();
   }
+  renderDevices(state);
   renderReconcile(rec);
   renderProjects(state);
   renderDepsAndSnapshots(state.dependencies || {}, state.snapshots || []);
+}
+
+function closeModal() {
+  document.getElementById('modalBackdrop')?.classList.add('hidden');
+}
+
+function openModal({ title, body, buttons }) {
+  const backdrop = document.getElementById('modalBackdrop');
+  const titleEl = document.getElementById('modalTitle');
+  const bodyEl = document.getElementById('modalBody');
+  const actionsEl = document.getElementById('modalActions');
+  if (!backdrop || !titleEl || !bodyEl || !actionsEl) return;
+
+  titleEl.textContent = title || '';
+  bodyEl.textContent = body || '';
+  actionsEl.innerHTML = '';
+  for (const cfg of buttons || []) {
+    const b = document.createElement('button');
+    b.className = `btn ${cfg.cls || ''}`.trim();
+    b.textContent = cfg.label;
+    b.addEventListener('click', async () => {
+      closeModal();
+      if (cfg.onClick) await cfg.onClick();
+    });
+    actionsEl.appendChild(b);
+  }
+  backdrop.classList.remove('hidden');
+}
+
+document.getElementById('modalBackdrop')?.addEventListener('click', (e) => {
+  if (e.target?.id === 'modalBackdrop') closeModal();
+});
+
+function renderDevices(state) {
+  const listEl = document.getElementById('devicesList');
+  const badgeEl = document.getElementById('devicesCountBadge');
+  if (!listEl || !badgeEl) return;
+  const devices = state.devices || [];
+  badgeEl.textContent = String(devices.length);
+  const zh = activeLang() === 'zh';
+
+  listEl.innerHTML = !devices.length
+    ? `<div class="empty-box">${zh ? '暂无已连接设备记录' : 'No connected devices recorded yet.'}</div>`
+    : devices.map((d) => {
+        const curBadge = d.isCurrent ? `<span class="badge ok">${escapeHtml(t('currentDeviceBadge'))}</span>` : '';
+        const remBadge = d.pendingRemoval ? `<span class="badge warn">${escapeHtml(t('pendingRemoveBadge'))}</span>` : '';
+        const actionBtn = d.isCurrent
+          ? ''
+          : (d.pendingRemoval
+              ? `<button class="btn sm" data-cancel-device="${escapeHtml(d.deviceId)}">${escapeHtml(t('undoBtn'))}</button>`
+              : `<button class="btn sm danger-outline" data-remove-device="${escapeHtml(d.deviceId)}" data-device-name="${escapeHtml(d.deviceName)}">${escapeHtml(t('removeDeviceBtn'))}</button>`);
+        return `
+          <div class="row-item">
+            <div class="row-main">
+              <div class="row-title">
+                <span>${escapeHtml(d.deviceName || d.deviceId)}</span>
+                <span class="badge muted">${escapeHtml(d.os || 'unknown')}</span>
+                ${curBadge}
+                ${remBadge}
+              </div>
+              <div class="row-sub">${escapeHtml(d.deviceId)} · ${zh ? `共享项目 ${d.projectCount || 0}` : `${d.projectCount || 0} project(s)`}${d.updatedAt ? ` · ${escapeHtml(d.updatedAt)}` : ''}</div>
+            </div>
+            <div class="row-actions">${actionBtn}</div>
+          </div>
+        `;
+      }).join('');
+
+  listEl.querySelectorAll('button[data-remove-device]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const devId = btn.dataset.removeDevice;
+      const devName = btn.dataset.deviceName || devId;
+      openModal({
+        title: zh ? `从云端移除设备「${devName}」？` : `Remove device "${devName}" from cloud?`,
+        body: zh
+          ? '将从云端设备列表中清除该机器（不会删除那台机器本地的任何文件，纯后台模式下会立即同步到云端）。'
+          : 'This removes the device record from cloud metadata (does not delete local files on that machine).',
+        buttons: [
+          { label: zh ? '取消' : 'Cancel' },
+          {
+            label: zh ? '确认从云端移除' : 'Remove Device',
+            cls: 'danger',
+            onClick: async () => {
+              try {
+                const next = await api('/api/remove-device', { deviceId: devId });
+                renderState(next);
+                if (next.syncStarted) {
+                  renderProgressCard(next.progress);
+                  startProgressPolling();
+                }
+                showToast(zh ? '已提交设备移除' : 'Device removal queued');
+              } catch (e) {
+                showToast(e.message);
+              }
+            },
+          },
+        ],
+      });
+    });
+  });
+
+  listEl.querySelectorAll('button[data-cancel-device]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      try {
+        const next = await api('/api/cancel-device-removal', { deviceId: btn.dataset.cancelDevice });
+        renderState(next);
+        showToast(zh ? '已撤销设备移除' : 'Canceled device removal');
+      } catch (e) {
+        showToast(e.message);
+      }
+    });
+  });
 }
 
 const SYNC_STAGES = [
@@ -529,6 +660,41 @@ function startProgressPolling() {
 
 function renderReconcile(rec) {
   const dict = I18N[activeLang()] || I18N.en;
+  const zh = activeLang() === 'zh';
+
+  const pendingRemArea = document.getElementById('pendingRemoteDeletesArea');
+  if (pendingRemArea) {
+    const prem = rec.pendingRemoteDeletes || [];
+    pendingRemArea.innerHTML = prem.length === 0 ? '' : `
+      <div class="alert-card">
+        <strong>${zh ? `待同步提交的远端删除 (${prem.length} 项)` : `Queued Remote Deletions (${prem.length})`}</strong>
+        <p class="hint">${zh ? '纯后台模式下会自动推送生效；若为 gdrive-cli 模式，将在下次同步推送时从云端移除。' : 'Will be committed to Google Drive on next push.'}</p>
+        <div class="items-list">
+          ${prem.map((d) => `
+            <div class="row-item">
+              <div class="row-main">
+                <div class="row-title">${escapeHtml(d.name)} <span class="badge warn">${escapeHtml(d.kind)}</span></div>
+                <div class="row-sub">${escapeHtml(d.itemKey)}</div>
+              </div>
+              <button class="btn sm" data-cancel-remote-del="${escapeHtml(d.itemKey)}">${escapeHtml(t('undoBtn'))}</button>
+            </div>
+          `).join('')}
+        </div>
+      </div>
+    `;
+    pendingRemArea.querySelectorAll('button[data-cancel-remote-del]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        try {
+          const next = await api('/api/cancel-remote-delete', { itemKey: btn.dataset.cancelRemoteDel });
+          renderState(next);
+          showToast(zh ? '已撤销远端删除' : 'Canceled remote delete');
+        } catch (e) {
+          showToast(e.message);
+        }
+      });
+    });
+  }
+
   const delArea = document.getElementById('pendingDeletionsArea');
   const dels = rec.pendingDeletions || [];
   delArea.innerHTML = dels.length === 0 ? '' : `
@@ -625,6 +791,10 @@ function renderReconcile(rec) {
       ? `<div class="empty-box">${escapeHtml(t('noMatch'))}</div>`
       : items.map((it) => {
           const [label, cls] = dict.status[it.status] || [it.status, 'muted'];
+          const canRemoteDel = ['synced', 'remote_only', 'conflict'].includes(it.status);
+          const delBtn = canRemoteDel
+            ? `<button class="btn sm danger-outline" data-remote-delete="${escapeHtml(it.itemKey)}" data-item-name="${escapeHtml(it.name)}" data-item-status="${escapeHtml(it.status)}" data-item-kind="${escapeHtml(it.kind)}">${escapeHtml(t('remoteDeleteBtn'))}</button>`
+            : '';
           return `
             <div class="row-item">
               <div class="row-main">
@@ -635,14 +805,69 @@ function renderReconcile(rec) {
                 </div>
                 <div class="row-sub">${escapeHtml(it.itemKey)}</div>
               </div>
-              <label class="switch-wrap">
-                <span class="switch-label">${escapeHtml(it.excluded ? t('localOnlySwitch') : t('participateSync'))}</span>
-                <input type="checkbox" data-item-toggle="${escapeHtml(it.itemKey)}" ${it.excluded ? '' : 'checked'} />
-                <span class="slider"></span>
-              </label>
+              <div class="row-actions">
+                ${delBtn}
+                <label class="switch-wrap">
+                  <span class="switch-label">${escapeHtml(it.excluded ? t('localOnlySwitch') : t('participateSync'))}</span>
+                  <input type="checkbox" data-item-toggle="${escapeHtml(it.itemKey)}" ${it.excluded ? '' : 'checked'} />
+                  <span class="slider"></span>
+                </label>
+              </div>
             </div>
           `;
         }).join('');
+
+    listEl.querySelectorAll('button[data-remote-delete]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const key = btn.dataset.remoteDelete;
+        const name = btn.dataset.itemName || key;
+        const status = btn.dataset.itemStatus || '';
+        const kind = btn.dataset.itemKind || '';
+        const onlyRemoteOption = status === 'remote_only' || kind === 'marketplace-plugin';
+
+        const runRemoteDelete = async (deleteLocal) => {
+          try {
+            const next = await api('/api/delete-remote-item', { itemKey: key, deleteLocal });
+            renderState(next);
+            if (next.syncStarted) {
+              renderProgressCard(next.progress);
+              startProgressPolling();
+            }
+            showToast(zh ? '已提交远端删除' : 'Remote deletion queued');
+          } catch (e) {
+            showToast(e.message);
+          }
+        };
+
+        const buttons = [{ label: zh ? '取消' : 'Cancel' }];
+        if (onlyRemoteOption) {
+          buttons.push({
+            label: zh ? '从云端删除' : 'Delete from Cloud',
+            cls: 'danger',
+            onClick: () => runRemoteDelete(false),
+          });
+        } else {
+          buttons.push({
+            label: zh ? '仅删云端（保留本机）' : 'Cloud Only (Keep Local)',
+            cls: 'primary',
+            onClick: () => runRemoteDelete(false),
+          });
+          buttons.push({
+            label: zh ? '云端与本机双删（先建快照）' : 'Delete Cloud & Local',
+            cls: 'danger',
+            onClick: () => runRemoteDelete(true),
+          });
+        }
+
+        openModal({
+          title: zh ? `远端删除「${name}」？` : `Delete "${name}" from cloud?`,
+          body: onlyRemoteOption
+            ? (zh ? '将从云端清单和同步包中移除该条目，其他已同步设备会收到确认提示。' : 'Removes this item from cloud metadata and bundles; other devices will be prompted.')
+            : (zh ? '可选择仅从云端移除（本机自动设为“仅本机”保留），或先自动建快照再同时删除本机与云端。其他设备均需确认后才会删除。' : 'Choose whether to remove only from cloud (keeping local as local-only) or delete both cloud and local after creating a snapshot.'),
+          buttons,
+        });
+      });
+    });
 
     listEl.querySelectorAll('input[data-item-toggle]').forEach((inp) => {
       inp.addEventListener('change', async () => {
@@ -992,63 +1217,19 @@ document.getElementById('syncNowBtn').addEventListener('click', async () => {
       return;
     }
 
-    if (res.triggered) {
-      renderProgressCard(res.progress);
-      showBanner(
-        `<div class="card-head" style="align-items:center;">
-          <div>
-            <strong>${zh ? '已发起 Google Drive 双向同步任务' : 'Started Google Drive sync task'}</strong>
-            <div class="row-sub">${zh ? '建议在下方连接方式切换为「Google Drive 直连 API」，即可纯后台运行并显示实时进度条，完全无需会话。' : 'Switch Transport Mode to Direct Google Drive API below for pure background sync without conversations.'}</div>
-          </div>
-        </div>`,
-        'ok'
-      );
-      showToast(zh ? '已发起同步任务' : 'Sync task started');
-      return;
-    }
-
-    let sent = false;
-    let lastErr = res.triggerError || '';
-    try {
-      if (typeof window.__AGY_MCP_APP_SEND_MESSAGE__ === 'function') {
-        await window.__AGY_MCP_APP_SEND_MESSAGE__(res.prompt);
-        sent = true;
-      } else if (window.sidecar?.agent?.startConversation) {
-        await window.sidecar.agent.startConversation(res.prompt, 'Antigravity Sync');
-        sent = true;
-      } else if (window.sidecar?.conversationId && window.sidecar?.agent?.sendMessage) {
-        await window.sidecar.agent.sendMessage(res.prompt);
-        sent = true;
-      }
-    } catch (err) {
-      lastErr = err?.message || String(err);
-    }
-
-    if (sent) {
-      showToast(zh ? '已在对话中触发 Google Drive 双向同步' : 'Triggered sync in conversation');
-    } else {
-      const isGlobalView = typeof window.__AGY_MCP_APP_CALL__ === 'function' && !window.sidecar;
-      const headline = isGlobalView
-        ? (zh
-          ? '左侧全局全页视图无绑定对话，无法直接调用 gdrive 插件。请复制指令到任意对话发送，或从右侧辅助栏（+ 菜单）打开 Antigravity Sync 即可一键自动同步：'
-          : 'Global sidebar view has no bound conversation for the gdrive plugin. Copy the prompt into any chat, or open Antigravity Sync in the right auxiliary pane (+) for 1-click auto-sync:')
-        : (zh ? '当前窗口暂无法自动拉起会话，请复制指令到对话中发送：' : 'Could not auto-start sync chat here. Copy & send this prompt:');
-      const diag = (!isGlobalView && lastErr) ? `<div class="row-sub" style="margin-top:4px;">${escapeHtml(lastErr)}</div>` : '';
+    if (res.requiresBackgroundMode) {
       showBanner(
         `<div class="card-head" style="align-items:center;">
           <div style="min-width:0;flex:1;">
-            <strong>${escapeHtml(headline)}</strong>
-            <div class="row-sub" style="margin-top:4px;"><code>${escapeHtml(res.prompt)}</code></div>
-            ${diag}
+            <strong>${zh ? '当前为「官方 gdrive 插件」模式，已禁止自动新建同步会话' : 'Auto-creating sync conversations is disabled in gdrive-cli mode'}</strong>
+            <div class="row-sub" style="margin-top:4px;">${zh ? '请在「总览与开关 → Google Drive 传输与频率」中切换为「Google Drive 直连 API」或「Google Drive 桌面端本地目录」，即可纯后台运行并显示实时进度条，完全无需会话。' : 'Switch Transport Mode to Direct Google Drive API or Drive Folder below for pure background sync with live progress bar and zero conversations.'}</div>
           </div>
-          <button id="copySyncPromptBtn" class="btn primary">${zh ? '复制指令' : 'Copy Prompt'}</button>
+          <button id="goToTransportBtn" class="btn primary">${zh ? '去设置直连模式' : 'Configure Direct Sync'}</button>
         </div>`
       );
-      document.getElementById('copySyncPromptBtn')?.addEventListener('click', async () => {
-        try {
-          await navigator.clipboard.writeText(res.prompt);
-          showToast(zh ? '已复制同步指令' : 'Prompt copied');
-        } catch {}
+      document.getElementById('goToTransportBtn')?.addEventListener('click', () => {
+        document.querySelector('.tab[data-tab="overview"]')?.click();
+        document.getElementById('transportCard')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
       });
     }
   } catch (e) {

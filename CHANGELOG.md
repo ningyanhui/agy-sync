@@ -2,6 +2,17 @@
 
 All notable changes to `agy-sync` are documented in this file.
 
+## [1.3.0] - 2026-12-02
+
+### Added
+- **Remote Delete in Control Panel**: Added **Delete Remote** on Skills/Plugins/Rules rows with a built-in modal offering **Cloud Only (Keep Local)** or **Delete Cloud & Local** (auto-snapshot first), plus **Connected Devices** management with **Remove Device** for retiring old machines.
+- **3+ Machine Peer Support**: Added `Connected Devices` panel card, cross-machine tar bundle preservation when one device excludes an item locally, and tombstone anti-resurrection when another device pushes before confirming deletion.
+- **Silent Background Auto-Sync**: In `gdrive-api` / `drive-folder` modes with Master Sync enabled, both `SessionStart` and the sidecar periodic timer trigger `sync_worker.py` silently in the background with zero conversations.
+
+### Fixed
+- **Zero-Conversation Guarantee**: Clicking **Sync Now** in `gdrive-cli` mode no longer calls `CreateConversation`; it prompts users to switch to a background transport mode (`gdrive-api` or `drive-folder`).
+- **Progress Lock & Completion Reset**: Active background worker PIDs no longer trigger false `Sync lock expired after inactivity` timeouts, and `mark_pushed` / `drive-folder` completion cleanly resets progress to `done / 100%` and clears any prior error.
+
 ## [1.2.1] - 2026-12-02
 
 ### Fixed

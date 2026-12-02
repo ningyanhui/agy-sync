@@ -69,11 +69,21 @@
 
         <div class="card">
           <h2 data-i18n="modulesTitle">同步模块开关</h2>
-          <p class="hint" data-i18n="modulesHint">勾选希望在公司与家里设备间保持一致的内容（敏感凭据与密钥默认始终排除）。</p>
+          <p class="hint" data-i18n="modulesHint">勾选希望在多台设备间保持一致的内容（敏感凭据与密钥默认始终排除）。</p>
           <div id="moduleSwitches" class="module-list"></div>
         </div>
 
-        <div class="card">
+        <div id="devicesCard" class="card">
+          <div class="card-head">
+            <div>
+              <h2><span data-i18n="devicesTitle">已连接设备</span> <span id="devicesCountBadge" class="badge muted">0</span></h2>
+              <p class="hint" data-i18n="devicesHint">支持 3 台及以上设备对等同步；可随时移除不再使用的旧设备。</p>
+            </div>
+          </div>
+          <div id="devicesList" class="items-list"></div>
+        </div>
+
+        <div id="transportCard" class="card">
           <h2 data-i18n="transportTitle">Google Drive 传输与频率</h2>
           <div class="form-grid">
             <label>
@@ -118,7 +128,7 @@
               <button id="logoutOAuthBtn" class="btn hidden" data-i18n="logoutOAuth">退出授权</button>
             </div>
             <details style="margin-top:8px;">
-              <summary class="hint" style="cursor:pointer;" data-i18n="oauthGuideSummary">如何获取一次性的 Google OAuth Client ID？（两台电脑共用同一组）</summary>
+              <summary class="hint" style="cursor:pointer;" data-i18n="oauthGuideSummary">如何获取一次性的 Google OAuth Client ID？（多台设备共用同一组）</summary>
               <div class="row-sub" style="margin-top:4px;" data-i18n="oauthGuideBody">
                 1. 在 Google Cloud Console 启用 Google Drive API；2. OAuth 同意屏幕选 External 并添加自己为测试用户；3. 创建凭据 → OAuth 客户端 ID → 应用类型选「桌面应用 (Desktop app)」，将 Client ID 与 Secret 填入上方并点击「浏览器授权登录」。
               </div>
@@ -133,6 +143,7 @@
 
       <!-- Tab 2: Skills & Plugins Reconciliation -->
       <section id="tab-reconcile" class="panel">
+        <div id="pendingRemoteDeletesArea"></div>
         <div id="pendingDeletionsArea"></div>
         <div id="pendingConflictsArea"></div>
 
@@ -251,6 +262,13 @@
     </main>
 
     <div id="toast" class="toast hidden"></div>
+    <div id="modalBackdrop" class="modal-backdrop hidden">
+      <div class="modal-dialog" role="dialog" aria-modal="true">
+        <h3 id="modalTitle"></h3>
+        <p id="modalBody" class="hint"></p>
+        <div id="modalActions" class="modal-actions"></div>
+      </div>
+    </div>
   </div>
   <script src="/app.js"></script>
 </body>

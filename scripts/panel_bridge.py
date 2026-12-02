@@ -27,6 +27,11 @@ from agy_sync.paths import SyncPaths  # noqa: E402
 from agy_sync.progress import clear_progress, read_progress, update_progress  # noqa: E402
 from agy_sync.project_matcher import build_projects_view, discover_local_projects, inspect_local_project  # noqa: E402
 from agy_sync.reconcile import (  # noqa: E402
+    cancel_pending_device_removal,
+    cancel_pending_remote_delete,
+    list_connected_devices,
+    queue_remote_device_removal,
+    queue_remote_item_delete,
     reconcile_inventory,
     resolve_item_conflict,
     resolve_remote_deletion,
@@ -47,12 +52,68 @@ def _build_state(paths: SyncPaths) -> dict[str, Any]:
         "config": cfg,
         "oauth": oauth_status(paths),
         "progress": read_progress(paths),
+        "devices": list_connected_devices(paths, cfg),
         "reconciliation": reconciliation,
         "projects": status.get("localProjects", []),
         "projectsView": build_projects_view(paths, cfg),
         "dependencies": deps,
         "snapshots": snapshots,
     }
+
+
+def _can_run_background_sync(paths: SyncPaths, cfg: dict[str, Any]) -> tuple[bool, str]:
+    transport = str(cfg.get("transport") or "gdrive-cli")
+    drive_folder = str(cfg.get("driveFolderPath") or "").strip()
+    if transport == "gdrive-api":
+        if not oauth_status(paths).get("authorized"):
+            return False, "Google Drive OAuth is not authorized yet. Please save Client ID and sign in first."
+        return True, transport
+    if transport == "drive-folder":
+        if not drive_folder:
+            return False, "Drive folder path is not configured."
+        return True, transport
+    return False, "gdrive-cli requires background mode switch"
+
+
+def _spawn_background_sync(paths: SyncPaths, transport: str, detail: str = "Starting background sync...") -> dict[str, Any]:
+    update_progress(
+        paths,
+        running=True,
+        transport=transport,
+        stage="connect_remote",
+        percent=5,
+        detail=detail,
+        started_at=utc_now_iso(),
+        finished_at="",
+        summary=None,
+        error=None,
+        pid=None,
+    )
+    worker = SCRIPTS_DIR / "sync_worker.py"
+    popen_kwargs: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "close_fds": True,
+    }
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = (
+            subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
+        )
+    else:
+        popen_kwargs["start_new_session"] = True
+    cmd = [
+        sys.executable,
+        str(worker),
+        "--home-dir",
+        str(paths.home_dir),
+        "--plugin-data-dir",
+        str(paths.plugin_data_dir),
+        "--transport",
+        transport,
+    ]
+    proc = subprocess.Popen(cmd, **popen_kwargs)
+    return update_progress(paths, pid=proc.pid)
 
 
 def _trigger_sync_conversation(prompt: str) -> dict[str, Any]:
@@ -229,9 +290,74 @@ def dispatch(action: str, args: dict[str, Any], paths: SyncPaths | None = None) 
     if action == "clear_progress":
         return {"ok": True, "progress": clear_progress(paths)}
 
+    if action == "delete_remote_item":
+        res = queue_remote_item_delete(
+            paths,
+            cfg,
+            str(args.get("itemKey") or ""),
+            delete_local=bool(args.get("deleteLocal", False)),
+        )
+        if not res.get("ok"):
+            return res
+        cfg = load_sync_config(paths)
+        can_bg, bg_transport = _can_run_background_sync(paths, cfg)
+        sync_started = False
+        if can_bg and not read_progress(paths).get("running"):
+            _spawn_background_sync(paths, bg_transport, detail="Applying remote deletion to Google Drive...")
+            sync_started = True
+        state = _build_state(paths)
+        state["actionResult"] = res
+        state["syncStarted"] = sync_started
+        return state
+
+    if action == "cancel_remote_delete":
+        res = cancel_pending_remote_delete(paths, cfg, str(args.get("itemKey") or ""))
+        state = _build_state(paths)
+        state["actionResult"] = res
+        return state
+
+    if action == "remove_device":
+        res = queue_remote_device_removal(paths, cfg, str(args.get("deviceId") or ""))
+        if not res.get("ok"):
+            return res
+        cfg = load_sync_config(paths)
+        can_bg, bg_transport = _can_run_background_sync(paths, cfg)
+        sync_started = False
+        if can_bg and not read_progress(paths).get("running"):
+            _spawn_background_sync(paths, bg_transport, detail="Removing device from Google Drive metadata...")
+            sync_started = True
+        state = _build_state(paths)
+        state["actionResult"] = res
+        state["syncStarted"] = sync_started
+        return state
+
+    if action == "cancel_device_removal":
+        res = cancel_pending_device_removal(paths, cfg, str(args.get("deviceId") or ""))
+        state = _build_state(paths)
+        state["actionResult"] = res
+        return state
+
+    if action == "auto_sync_tick":
+        if not cfg.get("syncEnabled"):
+            return {"ok": True, "triggered": False, "reason": "disabled"}
+        can_bg, bg_transport = _can_run_background_sync(paths, cfg)
+        if not can_bg:
+            return {"ok": True, "triggered": False, "reason": "not_background_transport"}
+        if read_progress(paths).get("running"):
+            return {"ok": True, "triggered": False, "reason": "already_running"}
+        from session_start_hook import _has_fast_local_changes, _minutes_since  # noqa: E402
+
+        interval = int(cfg.get("pullIntervalMinutes") or 30)
+        mins_pull = _minutes_since(cfg.get("lastPullAt", ""))
+        pull_due = mins_pull is None or mins_pull >= interval
+        local_dirty = _has_fast_local_changes(paths, cfg)
+        if not pull_due and not local_dirty:
+            return {"ok": True, "triggered": False, "reason": "up_to_date"}
+        prog = _spawn_background_sync(paths, bg_transport, detail="Auto-syncing in background...")
+        return {"ok": True, "triggered": True, "mode": bg_transport, "progress": prog}
+
     if action == "sync_now":
         transport = cfg.get("transport", "gdrive-cli")
-        drive_folder = (cfg.get("driveFolderPath") or "").strip()
         cur_prog = read_progress(paths)
         if cur_prog.get("running"):
             return {
@@ -242,95 +368,22 @@ def dispatch(action: str, args: dict[str, Any], paths: SyncPaths | None = None) 
             }
 
         if transport in ("gdrive-api", "drive-folder"):
-            if transport == "gdrive-api" and not oauth_status(paths).get("authorized"):
-                return {
-                    "ok": False,
-                    "error": "Google Drive OAuth is not authorized yet. Please save Client ID and sign in first.",
-                }
-            if transport == "drive-folder" and not drive_folder:
-                return {"ok": False, "error": "Drive folder path is not configured."}
-
-            prog = update_progress(
-                paths,
-                running=True,
-                transport=transport,
-                stage="connect_remote",
-                percent=5,
-                detail="Starting background sync...",
-                started_at=utc_now_iso(),
-                finished_at="",
-                summary=None,
-                error=None,
-                pid=None,
-            )
-            worker = SCRIPTS_DIR / "sync_worker.py"
-            popen_kwargs: dict[str, Any] = {
-                "stdin": subprocess.DEVNULL,
-                "stdout": subprocess.DEVNULL,
-                "stderr": subprocess.DEVNULL,
-                "close_fds": True,
-            }
-            if os.name == "nt":
-                popen_kwargs["creationflags"] = (
-                    subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
-                )
-            else:
-                popen_kwargs["start_new_session"] = True
-            cmd = [
-                sys.executable,
-                str(worker),
-                "--home-dir",
-                str(paths.home_dir),
-                "--plugin-data-dir",
-                str(paths.plugin_data_dir),
-                "--transport",
-                transport,
-            ]
-            proc = subprocess.Popen(cmd, **popen_kwargs)
-            prog = update_progress(paths, pid=proc.pid)
+            can_bg, err_or_mode = _can_run_background_sync(paths, cfg)
+            if not can_bg:
+                return {"ok": False, "error": err_or_mode}
+            prog = _spawn_background_sync(paths, err_or_mode)
             return {
                 "ok": True,
                 "started": True,
-                "mode": transport,
+                "mode": err_or_mode,
                 "progress": prog,
             }
 
-        prompt = "请使用 agy-sync 技能立即与 Google Drive 执行一次完整双向同步（先拉取并应用更新、自动安装缺失依赖，再推送本机最新变更）。"
-        update_progress(
-            paths,
-            running=True,
-            transport="gdrive-cli",
-            stage="connect_remote",
-            percent=10,
-            detail="Triggering Antigravity agent sync...",
-            started_at=utc_now_iso(),
-            finished_at="",
-            summary=None,
-            error=None,
-            pid=None,
-        )
-        trig = _trigger_sync_conversation(prompt)
-        if not trig.get("triggered"):
-            update_progress(
-                paths,
-                running=False,
-                stage="error",
-                percent=0,
-                detail=str(trig.get("error") or "Unable to start agent sync."),
-                finished_at=utc_now_iso(),
-                error=str(trig.get("error") or ""),
-                pid=None,
-            )
         return {
             "ok": True,
-            "started": bool(trig.get("triggered")),
+            "requiresBackgroundMode": True,
             "mode": "gdrive-cli",
-            "triggered": bool(trig.get("triggered")),
-            "conversationId": str(trig.get("conversationId") or ""),
-            "triggerError": str(trig.get("error") or ""),
-            "requiresAgent": not bool(trig.get("triggered")),
-            "prompt": prompt,
-            "progress": read_progress(paths),
+            "progress": cur_prog,
         }
 
     if action == "oauth_save_client":

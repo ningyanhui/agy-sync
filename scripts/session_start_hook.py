@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -12,8 +14,10 @@ SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-from agy_sync.config_store import load_sync_config  # noqa: E402
+from agy_sync.config_store import load_sync_config, utc_now_iso  # noqa: E402
+from agy_sync.gdrive_api import oauth_status  # noqa: E402
 from agy_sync.paths import SyncPaths  # noqa: E402
+from agy_sync.progress import read_progress, update_progress  # noqa: E402
 from agy_sync.secrets_filter import is_excluded  # noqa: E402
 
 
@@ -70,6 +74,55 @@ def evaluate_session_start(paths: SyncPaths | None = None) -> dict[str, Any]:
     local_dirty = _has_fast_local_changes(paths, cfg)
 
     if not pull_due and not local_dirty:
+        return {}
+
+    transport = str(cfg.get("transport") or "gdrive-cli")
+    drive_folder = str(cfg.get("driveFolderPath") or "").strip()
+    bg_ready = (transport == "gdrive-api" and bool(oauth_status(paths).get("authorized"))) or (
+        transport == "drive-folder" and bool(drive_folder)
+    )
+    if bg_ready:
+        if not read_progress(paths).get("running"):
+            update_progress(
+                paths,
+                running=True,
+                transport=transport,
+                stage="connect_remote",
+                percent=5,
+                detail="Auto-syncing in background...",
+                started_at=utc_now_iso(),
+                finished_at="",
+                summary=None,
+                error=None,
+                pid=None,
+            )
+            worker = SCRIPTS_DIR / "sync_worker.py"
+            popen_kwargs: dict[str, Any] = {
+                "stdin": subprocess.DEVNULL,
+                "stdout": subprocess.DEVNULL,
+                "stderr": subprocess.DEVNULL,
+                "close_fds": True,
+            }
+            if os.name == "nt":
+                popen_kwargs["creationflags"] = (
+                    subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
+                )
+            else:
+                popen_kwargs["start_new_session"] = True
+            proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    str(worker),
+                    "--home-dir",
+                    str(paths.home_dir),
+                    "--plugin-data-dir",
+                    str(paths.plugin_data_dir),
+                    "--transport",
+                    transport,
+                ],
+                **popen_kwargs,
+            )
+            update_progress(paths, pid=proc.pid)
         return {}
 
     reasons: list[str] = []

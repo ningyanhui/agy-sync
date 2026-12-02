@@ -119,6 +119,24 @@ def item_key_to_local_path(paths: SyncPaths, item_key: str) -> Path | None:
     return None
 
 
+def item_key_matches_logical(item_key: str, logical: str) -> bool:
+    """Return True if a logical tar archive path belongs to item_key."""
+    norm = logical.lstrip("/")
+    if item_key.startswith("agents-skill:"):
+        name = item_key[len("agents-skill:"):]
+        return norm == f"agents/skills/{name}" or norm.startswith(f"agents/skills/{name}/")
+    if item_key.startswith("config-skill:"):
+        name = item_key[len("config-skill:"):]
+        return norm == f"config/skills/{name}" or norm.startswith(f"config/skills/{name}/")
+    if item_key.startswith("custom-plugin:"):
+        name = item_key[len("custom-plugin:"):]
+        return norm == f"config/plugins/{name}" or norm.startswith(f"config/plugins/{name}/")
+    if item_key.startswith("rule:"):
+        rel = item_key[len("rule:"):].lstrip("/")
+        return norm == f"config/rules/{rel}"
+    return False
+
+
 def build_local_items_manifest(paths: SyncPaths, sync_config: dict[str, Any]) -> dict[str, dict[str, Any]]:
     """Enumerate all local Skills, Plugins, and Rules with deterministic content hashes."""
     user_ignores = list(sync_config.get("ignorePatterns") or [])
@@ -223,15 +241,21 @@ def compute_local_tombstones(
     sync_config: dict[str, Any],
     existing_remote_tombstones: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Detect previously synced items that were deleted locally (and not merely excluded)."""
+    """Detect deleted items and merge queued remote deletes while preventing tombstone resurrection."""
     tombstones = dict(existing_remote_tombstones or {})
     known: dict[str, Any] = sync_config.get("knownSyncedItems") or {}
+    dismissed: dict[str, str] = sync_config.get("dismissedTombstones") or {}
+    pending_remote: dict[str, Any] = sync_config.get("pendingRemoteDeletes") or {}
     device_id = str(sync_config.get("deviceId") or "local")
 
-    # Remove stale tombstones if item was re-installed locally
+    # Only clear an existing remote tombstone if this device explicitly chose keep_local (dismissed it)
     for key in list(tombstones.keys()):
-        if key in local_items:
+        if key in local_items and dismissed.get(key) == (tombstones[key] or {}).get("deletedAt"):
             tombstones.pop(key, None)
+
+    for key, entry in pending_remote.items():
+        if isinstance(entry, dict):
+            tombstones[key] = dict(entry)
 
     for key, meta in known.items():
         if key not in local_items and not _is_item_excluded(key, sync_config):
@@ -341,6 +365,11 @@ def reconcile_inventory(
         "items": records,
         "pendingDeletions": pending_deletions,
         "pendingConflicts": pending_conflicts,
+        "pendingRemoteDeletes": sorted(
+            (v for v in (sync_config.get("pendingRemoteDeletes") or {}).values() if isinstance(v, dict)),
+            key=lambda x: str(x.get("itemKey") or ""),
+        ),
+        "pendingDeviceRemovals": list(sync_config.get("pendingDeviceRemovals") or []),
     }
 
 
@@ -493,3 +522,132 @@ def resolve_item_conflict(
                 restored += 1
 
     return {"ok": True, "itemKey": item_key, "choice": "use_remote", "snapshotId": snap_id, "restoredFiles": restored}
+
+
+def queue_remote_item_delete(
+    paths: SyncPaths,
+    sync_config: dict[str, Any],
+    item_key: str,
+    delete_local: bool = False,
+) -> dict[str, Any]:
+    """Queue a remote item deletion (tombstone) and optionally snapshot-delete the local copy."""
+    key = str(item_key or "").strip()
+    if not key:
+        return {"ok": False, "error": "itemKey is required"}
+
+    if key.startswith("marketplace-plugin:"):
+        delete_local = False
+
+    snap_id = ""
+    if delete_local:
+        target = item_key_to_local_path(paths, key)
+        if target is not None and target.exists():
+            snap_targets = [target] if target.is_file() else [f for f in target.rglob("*") if f.is_file()]
+            snap_id = create_snapshot(paths, f"remote-del-{target.name}", snap_targets)
+            if target.is_file():
+                target.unlink()
+            else:
+                shutil.rmtree(target)
+        known = dict(sync_config.get("knownSyncedItems") or {})
+        known.pop(key, None)
+        sync_config["knownSyncedItems"] = known
+    else:
+        toggle_item_exclusion(paths, sync_config, key, True)
+
+    kind, _, name = key.partition(":")
+    pending = dict(sync_config.get("pendingRemoteDeletes") or {})
+    pending[key] = {
+        "itemKey": key,
+        "kind": kind,
+        "name": name or key,
+        "deletedBy": str(sync_config.get("deviceId") or "local"),
+        "deletedAt": utc_now_iso(),
+    }
+    sync_config["pendingRemoteDeletes"] = pending
+    dismissed = dict(sync_config.get("dismissedTombstones") or {})
+    dismissed.pop(key, None)
+    sync_config["dismissedTombstones"] = dismissed
+    save_sync_config(paths, sync_config)
+    return {"ok": True, "itemKey": key, "deleteLocal": delete_local, "snapshotId": snap_id}
+
+
+def cancel_pending_remote_delete(
+    paths: SyncPaths,
+    sync_config: dict[str, Any],
+    item_key: str,
+) -> dict[str, Any]:
+    pending = dict(sync_config.get("pendingRemoteDeletes") or {})
+    pending.pop(str(item_key or ""), None)
+    sync_config["pendingRemoteDeletes"] = pending
+    save_sync_config(paths, sync_config)
+    return {"ok": True, "itemKey": item_key}
+
+
+def queue_remote_device_removal(
+    paths: SyncPaths,
+    sync_config: dict[str, Any],
+    target_device_id: str,
+) -> dict[str, Any]:
+    dev_id = str(target_device_id or "").strip()
+    if not dev_id:
+        return {"ok": False, "error": "deviceId is required"}
+    if dev_id == str(sync_config.get("deviceId") or ""):
+        return {"ok": False, "error": "Cannot remove the current device from itself."}
+    removals = set(str(x) for x in (sync_config.get("pendingDeviceRemovals") or []) if x)
+    removals.add(dev_id)
+    sync_config["pendingDeviceRemovals"] = sorted(removals)
+    save_sync_config(paths, sync_config)
+    return {"ok": True, "deviceId": dev_id}
+
+
+def cancel_pending_device_removal(
+    paths: SyncPaths,
+    sync_config: dict[str, Any],
+    target_device_id: str,
+) -> dict[str, Any]:
+    dev_id = str(target_device_id or "").strip()
+    removals = [str(x) for x in (sync_config.get("pendingDeviceRemovals") or []) if x and x != dev_id]
+    sync_config["pendingDeviceRemovals"] = removals
+    save_sync_config(paths, sync_config)
+    return {"ok": True, "deviceId": dev_id}
+
+
+def list_connected_devices(
+    paths: SyncPaths,
+    sync_config: dict[str, Any],
+    remote_meta: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    if remote_meta is None:
+        remote_meta = _load_remote_meta(paths, sync_config)
+    cur_id = str(sync_config.get("deviceId") or "")
+    pending_rem = set(str(x) for x in (sync_config.get("pendingDeviceRemovals") or []) if x)
+    devices_map: dict[str, dict[str, Any]] = {}
+
+    for dev_id, info in (remote_meta.get("devices") or {}).items():
+        if not isinstance(info, dict):
+            continue
+        devices_map[dev_id] = {
+            "deviceId": dev_id,
+            "deviceName": str(info.get("deviceName") or dev_id),
+            "os": str(info.get("os") or ""),
+            "updatedAt": str(info.get("updatedAt") or ""),
+            "projectCount": len(info.get("projects") or []),
+            "isCurrent": dev_id == cur_id,
+            "pendingRemoval": dev_id in pending_rem,
+        }
+
+    if cur_id and cur_id not in devices_map:
+        devices_map[cur_id] = {
+            "deviceId": cur_id,
+            "deviceName": str(sync_config.get("deviceName") or cur_id),
+            "os": str(sync_config.get("os") or ""),
+            "updatedAt": str(sync_config.get("lastPushAt") or sync_config.get("lastPullAt") or ""),
+            "projectCount": 0,
+            "isCurrent": True,
+            "pendingRemoval": False,
+        }
+
+    return sorted(
+        devices_map.values(),
+        key=lambda d: (0 if d["isCurrent"] else 1, -(len(d.get("updatedAt") or "") > 0), d.get("deviceName", "")),
+    )

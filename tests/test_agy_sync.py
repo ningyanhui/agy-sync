@@ -508,52 +508,19 @@ class TestAgySync(unittest.TestCase):
             dev_key = pushed_meta["latestDeviceId"]
             self.assertNotIn("git:github.com/example-user/demo-web-app", pushed_meta["devices"][dev_key]["projects"])
 
-    def test_trigger_sync_conversation(self) -> None:
-        from http.server import BaseHTTPRequestHandler, HTTPServer
-        import threading
+    def test_sync_now_never_creates_conversation_in_gdrive_cli(self) -> None:
+        import panel_bridge
 
-        captured: dict[str, str] = {}
-
-        class Handler(BaseHTTPRequestHandler):
-            def do_POST(self) -> None:  # noqa: N802
-                length = int(self.headers.get("Content-Length", "0"))
-                captured["path"] = self.path
-                captured["csrf"] = self.headers.get("x-antigravity-csrf-token", "")
-                captured["proto"] = self.headers.get("Connect-Protocol-Version", "")
-                captured["body"] = self.rfile.read(length).decode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.end_headers()
-                self.wfile.write(b'{"conversation":{"conversationId":"conv-sync-123"}}')
-
-            def log_message(self, *args: object) -> None:
-                pass
-
-        srv = HTTPServer(("127.0.0.1", 0), Handler)
-        t = threading.Thread(target=srv.serve_forever, daemon=True)
-        t.start()
-        old_addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS")
-        old_csrf = os.environ.get("ANTIGRAVITY_CSRF_TOKEN")
-        try:
-            os.environ["ANTIGRAVITY_LS_ADDRESS"] = f"127.0.0.1:{srv.server_port}"
-            os.environ["ANTIGRAVITY_CSRF_TOKEN"] = "test-csrf-xyz"
-            res = _trigger_sync_conversation("run sync")
-            self.assertTrue(res["triggered"])
-            self.assertEqual(res["conversationId"], "conv-sync-123")
-            self.assertEqual(captured["path"], "/product.v1.ConversationService/CreateConversation")
-            self.assertEqual(captured["csrf"], "test-csrf-xyz")
-            self.assertEqual(captured["proto"], "1")
-        finally:
-            if old_addr is None:
-                os.environ.pop("ANTIGRAVITY_LS_ADDRESS", None)
-            else:
-                os.environ["ANTIGRAVITY_LS_ADDRESS"] = old_addr
-            if old_csrf is None:
-                os.environ.pop("ANTIGRAVITY_CSRF_TOKEN", None)
-            else:
-                os.environ["ANTIGRAVITY_CSRF_TOKEN"] = old_csrf
-            srv.shutdown()
-            srv.server_close()
+        with tempfile.TemporaryDirectory() as td:
+            paths = SyncPaths.discover(home_dir=Path(td) / "home")
+            cfg = load_sync_config(paths)
+            cfg["transport"] = "gdrive-cli"
+            save_sync_config(paths, cfg)
+            res = panel_bridge.dispatch("sync_now", {}, paths=paths)
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["requiresBackgroundMode"])
+            self.assertEqual(res["mode"], "gdrive-cli")
+            self.assertFalse(res.get("triggered", False))
 
     def test_oauth_store_and_redaction(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -821,6 +788,96 @@ class TestAgySync(unittest.TestCase):
             (p_real / "node_modules").mkdir()
             audit2 = check_dependencies(paths)
             self.assertEqual(audit2["missingPackageDeps"], [])
+
+
+    def test_three_machine_sync_remote_delete_and_device_removal(self) -> None:
+        import tarfile
+        from agy_sync.progress import read_progress, update_progress
+        from agy_sync.reconcile import (
+            list_connected_devices,
+            queue_remote_device_removal,
+            queue_remote_item_delete,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            drive_dir = root / "drive"
+            paths_a = SyncPaths.discover(home_dir=root / "home_a")
+            paths_b = SyncPaths.discover(home_dir=root / "home_b")
+            paths_c = SyncPaths.discover(home_dir=root / "home_c")
+
+            for p, name in [(paths_a, "pc-a"), (paths_b, "pc-b"), (paths_c, "pc-c")]:
+                cfg = load_sync_config(p)
+                cfg.update({"deviceId": name, "deviceName": name, "syncEnabled": True, "transport": "drive-folder", "driveFolderPath": str(drive_dir)})
+                save_sync_config(p, cfg)
+
+            # Device A creates skill-shared and pushes
+            skill_a = paths_a.agents_dir / "skills" / "skill-shared"
+            skill_a.mkdir(parents=True)
+            (skill_a / "SKILL.md").write_text("# shared v1", encoding="utf-8")
+            prepare_push(paths_a, load_sync_config(paths_a))
+
+            # Device B pulls, then excludes skill-shared locally and pushes -> must NOT erase skill-shared from cloud bundle!
+            apply_pull(paths_b, load_sync_config(paths_b), dry_run=False, auto_install_deps=False)
+            toggle_item_exclusion(paths_b, load_sync_config(paths_b), "agents-skill:skill-shared", True)
+            prepare_push(paths_b, load_sync_config(paths_b))
+
+            bundle_path = drive_dir / "AntigravitySync" / "config-bundle.tar.gz"
+            with tarfile.open(bundle_path, "r:gz") as tar:
+                self.assertIn("files/agents/skills/skill-shared/SKILL.md", tar.getnames())
+
+            # Device C pulls -> receives skill-shared
+            apply_pull(paths_c, load_sync_config(paths_c), dry_run=False, auto_install_deps=False)
+            self.assertTrue((paths_c.agents_dir / "skills" / "skill-shared" / "SKILL.md").exists())
+
+            # Device A queues remote delete (keep local=True, delete_local=False) and pushes
+            res_del = queue_remote_item_delete(paths_a, load_sync_config(paths_a), "agents-skill:skill-shared", delete_local=False)
+            self.assertTrue(res_del["ok"])
+            self.assertTrue((paths_a.agents_dir / "skills" / "skill-shared" / "SKILL.md").exists())
+            prepare_push(paths_a, load_sync_config(paths_a))
+
+            # Device C pulls -> sees pendingDeletions, local file preserved
+            pull_c2 = apply_pull(paths_c, load_sync_config(paths_c), dry_run=False, auto_install_deps=False)
+            self.assertTrue(any(x["itemKey"] == "agents-skill:skill-shared" for x in pull_c2["reconciliation"]["pendingDeletions"]))
+            self.assertTrue((paths_c.agents_dir / "skills" / "skill-shared" / "SKILL.md").exists())
+
+            # Anti-resurrection: Device C pushes without dismissing tombstone -> must NOT resurrect skill-shared in cloud
+            prepare_push(paths_c, load_sync_config(paths_c))
+            meta_after_c = json.loads((drive_dir / "AntigravitySync" / "sync-meta.json").read_text(encoding="utf-8"))
+            self.assertNotIn("agents-skill:skill-shared", meta_after_c["itemsManifest"])
+            self.assertIn("agents-skill:skill-shared", meta_after_c["tombstones"])
+
+            # Device A queues remote delete with delete_local=True on a rule -> snapshot + local removal
+            (paths_a.config_dir / "rules").mkdir(parents=True, exist_ok=True)
+            rule_f = paths_a.config_dir / "rules" / "temp.md"
+            rule_f.write_text("temp rule", encoding="utf-8")
+            res_del2 = queue_remote_item_delete(paths_a, load_sync_config(paths_a), "rule:temp.md", delete_local=True)
+            self.assertTrue(res_del2["ok"])
+            self.assertTrue(bool(res_del2["snapshotId"]))
+            self.assertFalse(rule_f.exists())
+
+            # Device A removes Device B from cloud devices
+            devs_before = [d["deviceId"] for d in list_connected_devices(paths_a, load_sync_config(paths_a))]
+            self.assertIn("pc-b", devs_before)
+            queue_remote_device_removal(paths_a, load_sync_config(paths_a), "pc-b")
+            prepare_push(paths_a, load_sync_config(paths_a))
+            meta_final = json.loads((drive_dir / "AntigravitySync" / "sync-meta.json").read_text(encoding="utf-8"))
+            self.assertNotIn("pc-b", meta_final["devices"])
+
+            # Progress completion & alive PID protection
+            update_progress(paths_a, running=True, stage="upload_push", percent=80, error="old err", pid=os.getpid())
+            prog_file = paths_a.plugin_data_dir / "sync-progress.json"
+            pdata = json.loads(prog_file.read_text(encoding="utf-8"))
+            pdata["updatedAt"] = "2020-01-01T00:00:00Z"
+            prog_file.write_text(json.dumps(pdata), encoding="utf-8")
+            alive_prog = read_progress(paths_a, stale_seconds=1)
+            self.assertTrue(alive_prog["running"])
+            mark_pushed(paths_a, load_sync_config(paths_a))
+            done_prog = read_progress(paths_a)
+            self.assertFalse(done_prog["running"])
+            self.assertEqual(done_prog["stage"], "done")
+            self.assertEqual(done_prog["percent"], 100)
+            self.assertIsNone(done_prog["error"])
 
 
 if __name__ == "__main__":

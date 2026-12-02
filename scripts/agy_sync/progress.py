@@ -88,13 +88,15 @@ def read_progress(paths: SyncPaths, stale_seconds: int = STALE_LOCK_SECONDS) -> 
         now_ts = time.time()
         is_stale = updated_ts is not None and (now_ts - updated_ts) > stale_seconds
         pid = state.get("pid")
-        pid_dead = isinstance(pid, int) and pid > 0 and not _pid_is_alive(pid)
-        if is_stale or pid_dead:
+        has_pid = isinstance(pid, int) and pid > 0
+        pid_dead = has_pid and not _pid_is_alive(pid)
+        should_expire = pid_dead if has_pid else is_stale
+        if should_expire:
             state["running"] = False
             state["stage"] = "error"
             if not state.get("error"):
                 state["error"] = (
-                    "Sync lock expired after inactivity." if is_stale else "Background sync worker exited unexpectedly."
+                    "Background sync worker exited unexpectedly." if pid_dead else "Sync lock expired after inactivity."
                 )
             state["finishedAt"] = utc_now_iso()
             state["updatedAt"] = state["finishedAt"]

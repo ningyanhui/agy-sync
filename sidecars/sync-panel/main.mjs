@@ -104,6 +104,11 @@ for (const [route, action] of [
   ['/api/sync-now', 'sync_now'],
   ['/api/sync-progress', 'sync_progress'],
   ['/api/clear-progress', 'clear_progress'],
+  ['/api/delete-remote-item', 'delete_remote_item'],
+  ['/api/cancel-remote-delete', 'cancel_remote_delete'],
+  ['/api/remove-device', 'remove_device'],
+  ['/api/cancel-device-removal', 'cancel_device_removal'],
+  ['/api/auto-sync-tick', 'auto_sync_tick'],
   ['/api/oauth-save-client', 'oauth_save_client'],
   ['/api/oauth-start', 'oauth_start'],
   ['/api/oauth-logout', 'oauth_logout'],
@@ -116,5 +121,8 @@ for (const [route, action] of [
     app.api(route, async (data = {}) => await callBridge(action, data), 'GET');
   }
 }
+
+setTimeout(() => { callBridge('auto_sync_tick', {}).catch(() => {}); }, 5000);
+setInterval(() => { callBridge('auto_sync_tick', {}).catch(() => {}); }, 60000);
 
 app.run();

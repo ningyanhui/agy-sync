@@ -33,6 +33,7 @@ from .reconcile import (
     build_local_items_manifest,
     compute_local_tombstones,
     excluded_items_to_ignore_patterns,
+    item_key_matches_logical,
     reconcile_inventory,
 )
 from .secrets_filter import is_excluded
@@ -167,6 +168,7 @@ def _write_tar_from_files(
     tar_path: Path,
     file_items: list[tuple[str, Path]],
     extra_json_entries: dict[str, Any] | None = None,
+    preserved_entries: list[tuple[str, bytes, float]] | None = None,
 ) -> dict[str, Any]:
     tar_path.parent.mkdir(parents=True, exist_ok=True)
     manifest_files: dict[str, dict[str, Any]] = {}
@@ -175,6 +177,16 @@ def _write_tar_from_files(
             data = abs_path.read_bytes()
             h = sha256_bytes(data)
             mtime = abs_path.stat().st_mtime
+            manifest_files[logical] = {"sha256": h, "mtime": mtime, "size": len(data)}
+            info = tarfile.TarInfo(name=f"files/{logical}")
+            info.size = len(data)
+            info.mtime = int(mtime)
+            tar.addfile(info, io.BytesIO(data))
+
+        for logical, data, mtime in (preserved_entries or []):
+            if logical in manifest_files:
+                continue
+            h = sha256_bytes(data)
             manifest_files[logical] = {"sha256": h, "mtime": mtime, "size": len(data)}
             info = tarfile.TarInfo(name=f"files/{logical}")
             info.size = len(data)
@@ -242,7 +254,70 @@ def prepare_push(
         },
     }
 
-    cfg_files = _collect_config_files(paths, sync_config)
+    pending_dev_removals = set(str(x) for x in (sync_config.get("pendingDeviceRemovals") or []) if x)
+    for rem_dev_id in pending_dev_removals:
+        if rem_dev_id != device_id:
+            existing_devices.pop(rem_dev_id, None)
+
+    local_items = build_local_items_manifest(paths, sync_config)
+    tombstones = compute_local_tombstones(local_items, sync_config, existing_remote_tombstones)
+    active_tombstone_keys = set(tombstones.keys())
+
+    # Merge remote itemsManifest (minus tombstoned items) with active non-excluded local items (also minus tombstoned items)
+    merged_items_manifest: dict[str, Any] = {
+        k: v for k, v in existing_remote_items.items() if k not in active_tombstone_keys
+    }
+    known_after_push: dict[str, Any] = {}
+    now_iso = utc_now_iso()
+    for k, item in local_items.items():
+        if item.get("excluded") or k in active_tombstone_keys:
+            continue
+        merged_items_manifest[k] = {
+            "itemKey": k,
+            "kind": item["kind"],
+            "name": item["name"],
+            "sha256": item["sha256"],
+            "mtime": item["mtime"],
+            "catalogId": item.get("catalogId", ""),
+        }
+        known_after_push[k] = {
+            "kind": item["kind"],
+            "name": item["name"],
+            "sha256": item["sha256"],
+            "syncedAt": now_iso,
+        }
+
+    raw_cfg_files = _collect_config_files(paths, sync_config)
+    cfg_files = [
+        (logical, ap)
+        for logical, ap in raw_cfg_files
+        if not any(item_key_matches_logical(tk, logical) for tk in active_tombstone_keys)
+    ]
+
+    # Preserve files from previous remote bundle for items active on other devices (e.g. excluded only on this PC)
+    local_logicals = {logical for logical, _ in cfg_files}
+    preserved_cfg_entries: list[tuple[str, bytes, float]] = []
+    prev_cfg_bundle = paths.staging_pull_dir / "config-bundle.tar.gz"
+    if not prev_cfg_bundle.exists() and sync_config.get("transport") == "drive-folder" and sync_config.get("driveFolderPath"):
+        cand_b = Path(sync_config["driveFolderPath"]).expanduser() / (sync_config.get("driveRootName") or "AntigravitySync") / "config-bundle.tar.gz"
+        if cand_b.exists():
+            prev_cfg_bundle = cand_b
+    if prev_cfg_bundle.exists():
+        try:
+            with tarfile.open(prev_cfg_bundle, "r:gz") as rtar:
+                for m in rtar.getmembers():
+                    if not is_safe_tar_member(m) or not m.name.startswith("files/"):
+                        continue
+                    logical = m.name[len("files/"):]
+                    if logical in local_logicals:
+                        continue
+                    if any(item_key_matches_logical(tk, logical) for tk in active_tombstone_keys):
+                        continue
+                    if any(item_key_matches_logical(mk, logical) for mk in merged_items_manifest):
+                        preserved_cfg_entries.append((logical, rtar.extractfile(m).read(), float(m.mtime or 0)))
+        except Exception:
+            pass
+
     portable_cfg: dict[str, Any] = {}
     if paths.config_json_path.exists():
         try:
@@ -254,6 +329,11 @@ def prepare_push(
 
     update_progress(paths, stage="pack_push", percent=70, detail="Packing local configuration and skills...")
     deps_manifest = build_dependencies_manifest(paths, sync_config)
+    if deps_manifest.get("marketplacePlugins"):
+        deps_manifest["marketplacePlugins"] = [
+            mp for mp in deps_manifest["marketplacePlugins"]
+            if f"marketplace-plugin:{mp.get('dir', '')}" not in active_tombstone_keys
+        ]
     config_bundle_path = staging / "config-bundle.tar.gz"
     cfg_hashes = _write_tar_from_files(
         config_bundle_path,
@@ -262,6 +342,7 @@ def prepare_push(
             "config-portable.json": portable_cfg,
             "dependencies-manifest.json": deps_manifest,
         },
+        preserved_entries=preserved_cfg_entries,
     )
 
     artifacts: list[dict[str, Any]] = [
@@ -300,32 +381,7 @@ def prepare_push(
             "totalIndexed": len(conv_index.get("conversations") or {}),
         }
 
-    local_items = build_local_items_manifest(paths, sync_config)
-    tombstones = compute_local_tombstones(local_items, sync_config, existing_remote_tombstones)
-
-    # Merge remote itemsManifest (minus newly tombstoned items) with active non-excluded local items
-    merged_items_manifest: dict[str, Any] = {
-        k: v for k, v in existing_remote_items.items() if k not in tombstones
-    }
-    known_after_push: dict[str, Any] = {}
-    now_iso = utc_now_iso()
-    for k, item in local_items.items():
-        if item.get("excluded"):
-            continue
-        merged_items_manifest[k] = {
-            "itemKey": k,
-            "kind": item["kind"],
-            "name": item["name"],
-            "sha256": item["sha256"],
-            "mtime": item["mtime"],
-            "catalogId": item.get("catalogId", ""),
-        }
-        known_after_push[k] = {
-            "kind": item["kind"],
-            "name": item["name"],
-            "sha256": item["sha256"],
-            "syncedAt": now_iso,
-        }
+    # Tombstones & merged_items_manifest already computed before packing config-bundle.tar.gz
 
     meta_obj = {
         "schemaVersion": 2,
@@ -361,7 +417,19 @@ def prepare_push(
         sync_config["lastPushAt"] = utc_now_iso()
         sync_config["lastSyncedHashes"] = new_hashes
         sync_config["knownSyncedItems"] = known_after_push
+        sync_config["pendingRemoteDeletes"] = {}
+        sync_config["pendingDeviceRemovals"] = []
         save_sync_config(paths, sync_config)
+        update_progress(
+            paths,
+            running=False,
+            stage="done",
+            percent=100,
+            detail="Sync completed.",
+            finished_at=utc_now_iso(),
+            error=None,
+            pid=None,
+        )
         return {
             "ok": True,
             "transport": "drive-folder",
@@ -408,8 +476,19 @@ def mark_pushed(
         except Exception:
             pass
     sync_config["lastPushAt"] = utc_now_iso()
+    sync_config["pendingRemoteDeletes"] = {}
+    sync_config["pendingDeviceRemovals"] = []
     save_sync_config(paths, sync_config)
-    update_progress(paths, stage="upload_push", percent=98, detail="Recorded push completion.")
+    update_progress(
+        paths,
+        running=False,
+        stage="done",
+        percent=100,
+        detail="Sync completed.",
+        finished_at=utc_now_iso(),
+        error=None,
+        pid=None,
+    )
     return {"ok": True, "lastPushAt": sync_config["lastPushAt"], "driveRootFolderId": sync_config["driveRootFolderId"]}
 
 
@@ -558,10 +637,13 @@ def apply_pull(
                     tmp_c.write_text(json.dumps(merged_cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
                     os.replace(tmp_c, paths.config_json_path)
 
+            remote_tombstones = meta.get("tombstones") or {}
             for m in tar.getmembers():
                 if not is_safe_tar_member(m) or not m.name.startswith("files/"):
                     continue
                 logical = m.name[len("files/"):]
+                if any(item_key_matches_logical(tk, logical) for tk in remote_tombstones):
+                    continue
                 excluded, _ = is_excluded(logical, ignores)
                 if excluded:
                     continue
