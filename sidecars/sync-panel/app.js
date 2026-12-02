@@ -804,7 +804,10 @@ document.getElementById('syncNowBtn').addEventListener('click', async () => {
     let sent = false;
     let lastErr = res.triggerError || '';
     try {
-      if (window.sidecar?.agent?.startConversation) {
+      if (typeof window.__AGY_MCP_APP_SEND_MESSAGE__ === 'function') {
+        await window.__AGY_MCP_APP_SEND_MESSAGE__(res.prompt);
+        sent = true;
+      } else if (window.sidecar?.agent?.startConversation) {
         await window.sidecar.agent.startConversation(res.prompt, 'Antigravity Sync');
         sent = true;
       } else if (window.sidecar?.conversationId && window.sidecar?.agent?.sendMessage) {
@@ -818,11 +821,17 @@ document.getElementById('syncNowBtn').addEventListener('click', async () => {
     if (sent) {
       showToast(zh ? '已在对话中触发 Google Drive 双向同步' : 'Triggered sync in conversation');
     } else {
-      const diag = lastErr ? `<div class="row-sub" style="margin-top:4px;">${escapeHtml(lastErr)}</div>` : '';
+      const isGlobalView = typeof window.__AGY_MCP_APP_CALL__ === 'function' && !window.sidecar;
+      const headline = isGlobalView
+        ? (zh
+          ? '左侧全局全页视图无绑定对话，无法直接调用 gdrive 插件。请复制指令到任意对话发送，或从右侧辅助栏（+ 菜单）打开 Antigravity Sync 即可一键自动同步：'
+          : 'Global sidebar view has no bound conversation for the gdrive plugin. Copy the prompt into any chat, or open Antigravity Sync in the right auxiliary pane (+) for 1-click auto-sync:')
+        : (zh ? '当前窗口暂无法自动拉起会话，请复制指令到对话中发送：' : 'Could not auto-start sync chat here. Copy & send this prompt:');
+      const diag = (!isGlobalView && lastErr) ? `<div class="row-sub" style="margin-top:4px;">${escapeHtml(lastErr)}</div>` : '';
       showBanner(
         `<div class="card-head" style="align-items:center;">
           <div style="min-width:0;flex:1;">
-            <strong>${zh ? '当前窗口暂无法自动拉起会话，请复制指令到对话中发送：' : 'Could not auto-start sync chat here. Copy & send this prompt:'}</strong>
+            <strong>${escapeHtml(headline)}</strong>
             <div class="row-sub" style="margin-top:4px;"><code>${escapeHtml(res.prompt)}</code></div>
             ${diag}
           </div>

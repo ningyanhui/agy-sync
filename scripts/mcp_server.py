@@ -423,10 +423,17 @@ def _build_mcp_app_html() -> str:
     return txt ? JSON.parse(txt) : { ok: false, error: 'Empty response' };
   };
   req('ui/initialize', {
-    appInfo: { name: 'Antigravity Sync', version: '0.2.0' },
+    appInfo: { name: 'Antigravity Sync', version: '1.0.1' },
     appCapabilities: {},
     protocolVersion: '2026-01-26'
   }).then((initRes) => {
+    const caps = (initRes && initRes.hostCapabilities) || {};
+    if (caps.message) {
+      window.__AGY_MCP_APP_SEND_MESSAGE__ = (text) => req('ui/message', {
+        role: 'user',
+        content: [{ type: 'text', text }]
+      });
+    }
     const ctx = initRes && initRes.hostContext;
     if (ctx && ctx.styles && ctx.styles.variables) {
       for (const [k, v] of Object.entries(ctx.styles.variables)) {
