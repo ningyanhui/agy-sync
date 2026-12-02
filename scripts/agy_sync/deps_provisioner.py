@@ -399,8 +399,17 @@ def _rewrite_foreign_plugin_configs(paths: SyncPaths, os_name: str, runtimes: di
     if not plugins_root.exists():
         return rewritten
 
+    cfg_plugins: dict[str, Any] = {}
+    if paths.config_json_path.exists():
+        try:
+            cfg_plugins = (json.loads(paths.config_json_path.read_text(encoding="utf-8")).get("plugins")) or {}
+        except Exception:
+            cfg_plugins = {}
+
     for p_dir in plugins_root.iterdir():
-        if not p_dir.is_dir() or p_dir.name in KNOWN_OFFICIAL_PLUGINS or p_dir.name == "agy-sync":
+        if not p_dir.is_dir() or p_dir.name == "agy-sync":
+            continue
+        if is_marketplace_plugin_entry(p_dir.name, cfg_plugins.get(p_dir.name)):
             continue
         for fname in ("mcp_config.json", "hooks.json"):
             fpath = p_dir / fname
@@ -416,7 +425,7 @@ def _rewrite_foreign_plugin_configs(paths: SyncPaths, os_name: str, runtimes: di
             if new_text != orig_text:
                 rewritten.append(str(fpath))
                 if not dry_run:
-                    tmp = fpath.with_suffix(".json.tmp")
+                    tmp = fpath.with_name(f"{fpath.name}.{os.getpid()}.tmp")
                     tmp.write_text(new_text, encoding="utf-8")
                     os.replace(tmp, fpath)
     return rewritten

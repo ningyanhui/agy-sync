@@ -25,7 +25,7 @@ from agy_sync.bundle_sync import (  # noqa: E402
 )
 from agy_sync.config_store import load_sync_config, save_sync_config  # noqa: E402
 from agy_sync.deps_provisioner import check_dependencies, install_dependencies  # noqa: E402
-from agy_sync.paths import SyncPaths  # noqa: E402
+from agy_sync.paths import SyncPaths, resolve_remote_cache_dir  # noqa: E402
 from agy_sync.project_matcher import discover_local_projects, inspect_local_project  # noqa: E402
 from agy_sync.reconcile import (  # noqa: E402
     reconcile_inventory,
@@ -230,8 +230,14 @@ TOOLS: list[dict[str, Any]] = [
 ]
 
 
-def _load_manifest_if_given(paths: SyncPaths, manifest_path: str | None) -> dict[str, Any] | None:
-    cand = Path(manifest_path).expanduser() if manifest_path else (paths.staging_pull_dir / "sync-meta.json")
+def _load_manifest_if_given(paths: SyncPaths, cfg: dict[str, Any], manifest_path: str | None) -> dict[str, Any] | None:
+    if manifest_path:
+        cand = Path(manifest_path).expanduser()
+    else:
+        pull_dir = resolve_remote_cache_dir(paths, cfg)
+        cand = pull_dir / "sync-meta.json"
+        if not cand.exists() and pull_dir != paths.staging_pull_dir:
+            cand = paths.staging_pull_dir / "sync-meta.json"
     if not cand.exists():
         return None
     data = json.loads(cand.read_text(encoding="utf-8"))
@@ -250,6 +256,8 @@ def handle_tool_call(name: str, args: dict[str, Any], paths: SyncPaths | None = 
         state["pluginDataDir"] = str(paths.plugin_data_dir)
         state["driveRootFolderId"] = cfg.get("driveRootFolderId", "")
         state["driveFolderPath"] = cfg.get("driveFolderPath", "")
+        state["gitRepoUrl"] = cfg.get("gitRepoUrl", "")
+        state["gitBranch"] = cfg.get("gitBranch", "main")
         return state
 
     if name == "agy_sync_configure":
@@ -304,11 +312,11 @@ def handle_tool_call(name: str, args: dict[str, Any], paths: SyncPaths | None = 
         )
 
     if name == "agy_sync_check_dependencies":
-        manifest = _load_manifest_if_given(paths, args.get("manifestPath"))
+        manifest = _load_manifest_if_given(paths, cfg, args.get("manifestPath"))
         return check_dependencies(paths, manifest=manifest)
 
     if name == "agy_sync_install_dependencies":
-        manifest = _load_manifest_if_given(paths, args.get("manifestPath"))
+        manifest = _load_manifest_if_given(paths, cfg, args.get("manifestPath"))
         return install_dependencies(
             paths,
             manifest=manifest,
@@ -425,7 +433,7 @@ def _build_mcp_app_html() -> str:
     return txt ? JSON.parse(txt) : { ok: false, error: 'Empty response' };
   };
   req('ui/initialize', {
-    appInfo: { name: 'Antigravity Sync', version: '1.0.1' },
+    appInfo: { name: 'Antigravity Sync', version: '__AGY_SYNC_VERSION__' },
     appCapabilities: {},
     protocolVersion: '2026-01-26'
   }).then((initRes) => {
@@ -447,6 +455,7 @@ def _build_mcp_app_html() -> str:
   }).catch(() => {});
 })();
 """
+    bridge_js = bridge_js.replace("__AGY_SYNC_VERSION__", __version__)
     html = html.replace('<script src="/preload.js"></script>', f"<style>\n{css}\n</style>")
     html = html.replace('<link rel="stylesheet" href="/styles.css" />', "")
     if logo_uri:

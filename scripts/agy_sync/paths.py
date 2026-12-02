@@ -214,10 +214,11 @@ def materialize_path_str(
     py_val = python_path or ("python" if target_os == "windows" else "python3")
 
     out = text
-    # Translate foreign home prefixes like D:\Users\foo or /Users/foo
+    # Translate foreign home prefixes like D:\Users\foo, /Users/foo, or /home/foo
     out = re.sub(r"[A-Za-z]:[/\\]Users[/\\][^/\\\"'\s]+", "${HOME}", out)
-    if "${HOME}" not in out and target_os == "windows":
-        out = re.sub(r"/Users/[^/\"'\s]+", "${HOME}", out)
+    out = re.sub(r"/Users/[^/\"'\s]+", "${HOME}", out)
+    if target_os in ("windows", "darwin", "macos"):
+        out = re.sub(r"/home/[^/\"'\s]+", "${HOME}", out)
 
     # Translate foreign node/python binaries
     out = re.sub(r"[A-Za-z]:[/\\]Program Files[/\\]nodejs[/\\]node\.exe", "${NODE}", out, flags=re.IGNORECASE)

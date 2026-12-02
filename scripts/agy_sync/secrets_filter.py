@@ -81,9 +81,11 @@ def is_excluded(logical_path: str, user_ignore_patterns: Iterable[str] = ()) -> 
     lower_parts = [p.lower() for p in parts]
     filename_lower = lower_parts[-1]
 
-    # Never sync agy-sync's own runtime data or conflict backups
+    # Never sync agy-sync's own runtime data, temp files, or conflict backups
     if ".sync-conflict-" in filename_lower:
         return True, "conflict_backup"
+    if ".agy-sync.tmp" in filename_lower:
+        return True, "temp_file"
     if norm.startswith("antigravity/plugin_data/agy-sync/"):
         return True, "self_plugin_data"
 

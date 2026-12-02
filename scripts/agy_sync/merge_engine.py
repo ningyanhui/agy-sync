@@ -149,7 +149,7 @@ def apply_file_with_conflict_check(
     dest_path.parent.mkdir(parents=True, exist_ok=True)
 
     if not dest_path.exists():
-        tmp = dest_path.with_name(dest_path.name + ".agy-sync.tmp")
+        tmp = dest_path.with_name(f"{dest_path.name}.{os.getpid()}.agy-sync.tmp")
         tmp.write_bytes(incoming_bytes)
         os.replace(tmp, dest_path)
         return {"action": "added", "path": str(dest_path), "hash": incoming_hash}
@@ -161,7 +161,7 @@ def apply_file_with_conflict_check(
 
     # If local matches base (or no base recorded when first syncing identical/empty), accept remote cleanly
     if base_hash and local_hash == base_hash:
-        tmp = dest_path.with_name(dest_path.name + ".agy-sync.tmp")
+        tmp = dest_path.with_name(f"{dest_path.name}.{os.getpid()}.agy-sync.tmp")
         tmp.write_bytes(incoming_bytes)
         os.replace(tmp, dest_path)
         return {"action": "updated", "path": str(dest_path), "hash": incoming_hash}
@@ -177,14 +177,18 @@ def apply_file_with_conflict_check(
 
     if remote_mtime >= local_mtime:
         # Keep newer remote at dest_path, save local copy as conflict file
-        conflict_path.write_bytes(local_bytes)
-        tmp = dest_path.with_name(dest_path.name + ".agy-sync.tmp")
+        ctmp = conflict_path.with_name(f"{conflict_path.name}.{os.getpid()}.agy-sync.tmp")
+        ctmp.write_bytes(local_bytes)
+        os.replace(ctmp, conflict_path)
+        tmp = dest_path.with_name(f"{dest_path.name}.{os.getpid()}.agy-sync.tmp")
         tmp.write_bytes(incoming_bytes)
         os.replace(tmp, dest_path)
         winner = "remote"
     else:
         # Keep newer local at dest_path, save remote copy as conflict file
-        conflict_path.write_bytes(incoming_bytes)
+        ctmp = conflict_path.with_name(f"{conflict_path.name}.{os.getpid()}.agy-sync.tmp")
+        ctmp.write_bytes(incoming_bytes)
+        os.replace(ctmp, conflict_path)
         winner = "local"
 
     return {

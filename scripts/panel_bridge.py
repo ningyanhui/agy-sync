@@ -19,7 +19,7 @@ from agy_sync.bundle_sync import apply_pull, prepare_push, scan_local_state  # n
 from agy_sync.config_store import load_sync_config, save_sync_config, utc_now_iso  # noqa: E402
 from agy_sync.deps_provisioner import check_dependencies, install_dependencies  # noqa: E402
 from agy_sync.git_transport import create_private_github_repo  # noqa: E402
-from agy_sync.paths import SyncPaths  # noqa: E402
+from agy_sync.paths import SyncPaths, resolve_remote_cache_dir  # noqa: E402
 from agy_sync.progress import clear_progress, read_progress, update_progress  # noqa: E402
 from agy_sync.project_matcher import build_projects_view, discover_local_projects, inspect_local_project  # noqa: E402
 from agy_sync.reconcile import (  # noqa: E402
@@ -45,11 +45,26 @@ from agy_sync.secrets_sync import (  # noqa: E402
 from agy_sync.snapshots import list_snapshots, rollback_snapshot  # noqa: E402
 
 
+def _load_remote_deps_manifest(paths: SyncPaths, cfg: dict[str, Any]) -> dict[str, Any] | None:
+    pull_dir = resolve_remote_cache_dir(paths, cfg)
+    mf = pull_dir / "sync-meta.json"
+    if not mf.exists() and pull_dir != paths.staging_pull_dir:
+        mf = paths.staging_pull_dir / "sync-meta.json"
+    if not mf.exists():
+        return None
+    try:
+        data = json.loads(mf.read_text(encoding="utf-8"))
+        dep = data.get("dependenciesManifest") if isinstance(data, dict) else None
+        return dep if isinstance(dep, dict) else None
+    except Exception:
+        return None
+
+
 def _build_state(paths: SyncPaths) -> dict[str, Any]:
     cfg = load_sync_config(paths)
     status = scan_local_state(paths, cfg)
     reconciliation = reconcile_inventory(paths, cfg)
-    deps = check_dependencies(paths)
+    deps = check_dependencies(paths, manifest=_load_remote_deps_manifest(paths, cfg))
     snapshots = list_snapshots(paths)
     return {
         "ok": True,
@@ -143,7 +158,7 @@ def _trigger_sync_conversation(prompt: str) -> dict[str, Any]:
         headers={
             "Content-Type": "application/json",
             "Connect-Protocol-Version": "1",
-            "x-antigravity-csrf-token": csrf,
+            "x-codeium-csrf-token": csrf,
         },
     )
     try:
@@ -311,7 +326,8 @@ def dispatch(action: str, args: dict[str, Any], paths: SyncPaths | None = None) 
         can_bg, bg_transport = _can_run_background_sync(paths, cfg)
         sync_started = False
         if can_bg and not read_progress(paths).get("running"):
-            _spawn_background_sync(paths, bg_transport, detail="Applying remote deletion to Google Drive...")
+            target_label = "private Git repository" if bg_transport == "git-repo" else "Google Drive"
+            _spawn_background_sync(paths, bg_transport, detail=f"Applying remote deletion to {target_label}...")
             sync_started = True
         state = _build_state(paths)
         state["actionResult"] = res
@@ -332,7 +348,8 @@ def dispatch(action: str, args: dict[str, Any], paths: SyncPaths | None = None) 
         can_bg, bg_transport = _can_run_background_sync(paths, cfg)
         sync_started = False
         if can_bg and not read_progress(paths).get("running"):
-            _spawn_background_sync(paths, bg_transport, detail="Removing device from Google Drive metadata...")
+            target_label = "private Git repository" if bg_transport == "git-repo" else "Google Drive"
+            _spawn_background_sync(paths, bg_transport, detail=f"Removing device from {target_label} metadata...")
             sync_started = True
         state = _build_state(paths)
         state["actionResult"] = res
@@ -445,10 +462,10 @@ def dispatch(action: str, args: dict[str, Any], paths: SyncPaths | None = None) 
         return state
 
     if action == "deps_check":
-        return {"ok": True, "dependencies": check_dependencies(paths)}
+        return {"ok": True, "dependencies": check_dependencies(paths, manifest=_load_remote_deps_manifest(paths, cfg))}
 
     if action == "deps_install":
-        res = install_dependencies(paths, dry_run=bool(args.get("dryRun", False)))
+        res = install_dependencies(paths, manifest=_load_remote_deps_manifest(paths, cfg), dry_run=bool(args.get("dryRun", False)))
         state = _build_state(paths)
         state["actionResult"] = res
         return state

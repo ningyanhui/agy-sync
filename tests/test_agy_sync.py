@@ -1306,6 +1306,148 @@ class TestAgySync(unittest.TestCase):
             res2 = import_conversation_archive(paths, cfg, arc_path, local_projects)
             self.assertEqual(res2["action"], "imported")
 
+    def test_security_and_edge_case_audit_regressions(self) -> None:
+        from agy_sync.deps_provisioner import _rewrite_foreign_plugin_configs
+        from agy_sync.paths import materialize_path_str
+        from agy_sync.reconcile import item_key_to_local_path
+        from agy_sync.secrets_sync import build_secrets_bundle, save_secrets_passphrase, toggle_secret_env
+        from session_start_hook import _has_fast_local_changes
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            win_paths = SyncPaths.discover(home_dir=root / "win_home")
+            mac_paths = SyncPaths.discover(home_dir=root / "mac_home")
+
+            # 1. Encrypted secrets bundle must not be clobbered on missing or wrong passphrase
+            win_cfg = load_sync_config(win_paths)
+            win_cfg["modules"]["secrets"] = True
+            save_sync_config(win_paths, win_cfg)
+            toggle_secret_env(win_paths, win_cfg, "OPENAI_API_KEY", True)
+            save_secrets_passphrase(win_paths, "correct-passphrase")
+
+            bundle_path = root / "secrets-bundle.json"
+            enc_res = build_secrets_bundle(
+                win_paths,
+                load_sync_config(win_paths),
+                bundle_path,
+                env_override={"OPENAI_API_KEY": "sk-secret-value"},
+            )
+            self.assertTrue(enc_res["included"])
+            orig_bundle_bytes = bundle_path.read_bytes()
+
+            save_secrets_passphrase(mac_paths, "")
+            mac_cfg = load_sync_config(mac_paths)
+            mac_cfg["modules"]["secrets"] = True
+            save_sync_config(mac_paths, mac_cfg)
+            no_pass = build_secrets_bundle(
+                mac_paths,
+                mac_cfg,
+                root / "out-missing.json",
+                prev_remote_bundle=bundle_path,
+            )
+            self.assertFalse(no_pass["included"])
+            self.assertTrue(no_pass.get("needsPassphrase"))
+
+            save_secrets_passphrase(mac_paths, "wrong-passphrase")
+            bad_pass = build_secrets_bundle(
+                mac_paths,
+                mac_cfg,
+                bundle_path,
+                prev_remote_bundle=bundle_path,
+            )
+            self.assertFalse(bad_pass["included"])
+            self.assertTrue(bad_pass.get("needsPassphrase"))
+            self.assertEqual(bundle_path.read_bytes(), orig_bundle_bytes)
+
+            # 2. Path traversal rejection & same-second snapshot uniqueness & temp file filter
+            self.assertFalse(rollback_snapshot(win_paths, "../evil")["ok"])
+            self.assertFalse(rollback_snapshot(win_paths, r"..\..\evil")["ok"])
+            self.assertIsNone(item_key_to_local_path(win_paths, "agents-skill:../../evil"))
+            self.assertIsNone(item_key_to_local_path(win_paths, "rule:/etc/passwd"))
+            self.assertTrue(is_excluded("config/rules/AGENTS.md.1234.agy-sync.tmp")[0])
+
+            rule_f = win_paths.config_dir / "rules" / "AGENTS.md"
+            rule_f.parent.mkdir(parents=True, exist_ok=True)
+            rule_f.write_text("v1", encoding="utf-8")
+            s1 = create_snapshot(win_paths, "dup", [rule_f])
+            s2 = create_snapshot(win_paths, "dup", [rule_f])
+            self.assertNotEqual(s1, s2)
+
+            # 3. _rewrite_foreign_plugin_configs rewrites non-marketplace mempalace & materialize_path_str handles /Users on macOS
+            mp_dir = mac_paths.config_dir / "plugins" / "mempalace"
+            mp_dir.mkdir(parents=True)
+            (mp_dir / "mcp_config.json").write_text(
+                json.dumps({"mcpServers": {"mp": {"command": r"C:\Users\alice\.venv\Scripts\python.exe", "args": ["/Users/alice/run.py"]}}}),
+                encoding="utf-8",
+            )
+            rewritten = _rewrite_foreign_plugin_configs(mac_paths, "darwin", {"node": "/opt/homebrew/bin/node", "python": "/opt/homebrew/bin/python3"}, dry_run=False)
+            self.assertEqual(len(rewritten), 1)
+            rewritten_txt = (mp_dir / "mcp_config.json").read_text(encoding="utf-8")
+            self.assertNotIn("alice", rewritten_txt)
+            self.assertIn(mac_paths.home_dir.as_posix(), rewritten_txt)
+            self.assertEqual(materialize_path_str("/Users/alice/bin/tool", "darwin", home_dir=Path("/Users/bob")), "/Users/bob/bin/tool")
+
+            # 4. apply_pull module isolation (plugins=False, agentsSkills=False) & globalConversations snapshot
+            drive_dir = root / "drive_iso"
+            (win_paths.config_dir / "plugins" / "custom-p").mkdir(parents=True)
+            (win_paths.config_dir / "plugins" / "custom-p" / "plugin.json").write_text('{"name":"custom-p"}', encoding="utf-8")
+            (win_paths.agents_dir / "skills" / "sk1").mkdir(parents=True)
+            (win_paths.agents_dir / "skills" / "sk1" / "SKILL.md").write_text("# sk1", encoding="utf-8")
+            win_paths.config_json_path.write_text(
+                json.dumps({"plugins": {"mkt-p": {"installedFrom": {"id": "official/mkt-p"}}}}),
+                encoding="utf-8",
+            )
+            (win_paths.config_dir / "plugins" / "mkt-p").mkdir(parents=True)
+            win_cfg2 = load_sync_config(win_paths)
+            win_cfg2.update({"transport": "drive-folder", "driveFolderPath": str(drive_dir)})
+            save_sync_config(win_paths, win_cfg2)
+            push_iso = prepare_push(win_paths, win_cfg2)
+            self.assertEqual(push_iso["transport"], "drive-folder")
+
+            iso_paths = SyncPaths.discover(home_dir=root / "iso_home")
+            _init_summaries_db(iso_paths.conversation_summaries_db)
+            iso_cfg = load_sync_config(iso_paths)
+            iso_cfg.update({
+                "transport": "drive-folder",
+                "driveFolderPath": str(drive_dir),
+                "modules": {
+                    "config": True,
+                    "plugins": False,
+                    "agentsSkills": False,
+                    "memories": True,
+                    "conversations": False,
+                    "globalConversations": True,
+                    "secrets": False,
+                },
+            })
+            save_sync_config(iso_paths, iso_cfg)
+            pull_iso = apply_pull(iso_paths, iso_cfg, dry_run=False, auto_install_deps=False)
+            self.assertTrue(pull_iso["ok"])
+            self.assertFalse((iso_paths.config_dir / "plugins" / "custom-p").exists())
+            self.assertFalse((iso_paths.agents_dir / "skills" / "sk1").exists())
+            self.assertTrue((iso_paths.plugins_dir if hasattr(iso_paths, "plugins_dir") else iso_paths.plugin_data_dir / "snapshots" / pull_iso["snapshotId"] / "conversation_summaries.db").exists())
+
+            # 5. panel_bridge deps_check & state load remote dependenciesManifest from drive-folder cache
+            st = panel_dispatch("state", {}, paths=iso_paths)
+            self.assertTrue(any(m["dir"] == "mkt-p" for m in st["dependencies"]["missingMarketplacePlugins"]))
+            dc = panel_dispatch("deps_check", {}, paths=iso_paths)
+            self.assertTrue(any(m["dir"] == "mkt-p" for m in dc["dependencies"]["missingMarketplacePlugins"]))
+
+            # 6. session_start_hook._has_fast_local_changes detects custom plugins and ignores excludedItems
+            hook_paths = SyncPaths.discover(home_dir=root / "hook_home")
+            hcfg = load_sync_config(hook_paths)
+            hcfg["lastPushAt"] = "2020-01-01T00:00:00Z"
+            hcfg["excludedItems"] = {"skills": ["agents-skill:ignored-sk"], "plugins": [], "rules": []}
+            ign_sk = hook_paths.agents_dir / "skills" / "ignored-sk"
+            ign_sk.mkdir(parents=True)
+            (ign_sk / "SKILL.md").write_text("ignored", encoding="utf-8")
+            self.assertFalse(_has_fast_local_changes(hook_paths, hcfg))
+
+            p_new = hook_paths.config_dir / "plugins" / "my-plug"
+            p_new.mkdir(parents=True)
+            (p_new / "plugin.json").write_text("{}", encoding="utf-8")
+            self.assertTrue(_has_fast_local_changes(hook_paths, hcfg))
+
 
 if __name__ == "__main__":
     unittest.main()

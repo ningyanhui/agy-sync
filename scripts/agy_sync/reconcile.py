@@ -108,14 +108,14 @@ def item_key_to_logical_sample(item_key: str) -> str:
 
 def item_key_to_local_path(paths: SyncPaths, item_key: str) -> Path | None:
     if item_key.startswith("agents-skill:"):
-        return paths.agents_dir / "skills" / item_key[len("agents-skill:"):]
+        return safe_join(paths.agents_dir / "skills", item_key[len("agents-skill:"):])
     if item_key.startswith("config-skill:"):
-        return paths.config_dir / "skills" / item_key[len("config-skill:"):]
+        return safe_join(paths.config_dir / "skills", item_key[len("config-skill:"):])
     if item_key.startswith(("custom-plugin:", "marketplace-plugin:")):
         name = item_key.split(":", 1)[1]
-        return paths.config_dir / "plugins" / name
+        return safe_join(paths.config_dir / "plugins", name)
     if item_key.startswith("rule:"):
-        return paths.config_dir / "rules" / item_key[len("rule:"):]
+        return safe_join(paths.config_dir / "rules", item_key[len("rule:"):])
     return None
 
 
@@ -514,7 +514,7 @@ def resolve_item_conflict(
                 continue
             if item_key.startswith("rule:") and m.name == match_prefix:
                 target.parent.mkdir(parents=True, exist_ok=True)
-                tmp = target.with_name(target.name + ".agy-sync.tmp")
+                tmp = target.with_name(f"{target.name}.{os.getpid()}.agy-sync.tmp")
                 tmp.write_bytes(tar.extractfile(m).read())
                 os.replace(tmp, target)
                 restored += 1
@@ -524,7 +524,7 @@ def resolve_item_conflict(
                 if dst is None:
                     continue
                 dst.parent.mkdir(parents=True, exist_ok=True)
-                tmp = dst.with_name(dst.name + ".agy-sync.tmp")
+                tmp = dst.with_name(f"{dst.name}.{os.getpid()}.agy-sync.tmp")
                 tmp.write_bytes(tar.extractfile(m).read())
                 os.replace(tmp, dst)
                 restored += 1

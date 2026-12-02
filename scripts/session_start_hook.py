@@ -17,6 +17,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 from agy_sync.config_store import load_sync_config, utc_now_iso  # noqa: E402
 from agy_sync.paths import SyncPaths  # noqa: E402
 from agy_sync.progress import read_progress, update_progress  # noqa: E402
+from agy_sync.reconcile import excluded_items_to_ignore_patterns  # noqa: E402
 from agy_sync.secrets_filter import is_excluded  # noqa: E402
 
 
@@ -39,15 +40,38 @@ def _has_fast_local_changes(paths: SyncPaths, cfg: dict[str, Any]) -> bool:
     except Exception:
         return True
 
-    ignores = cfg.get("ignorePatterns") or []
-    roots = [
-        (paths.config_dir / "rules", "config/rules"),
-        (paths.config_dir / "skills", "config/skills"),
-        (paths.agents_dir / "skills", "agents/skills"),
-    ]
-    for fpath in (paths.config_json_path, paths.settings_json_path, paths.config_dir / "hooks.json", paths.config_dir / "mcp_config.json"):
-        if fpath.exists() and fpath.stat().st_mtime > last_epoch + 1.0:
-            return True
+    ignores = list(cfg.get("ignorePatterns") or [])
+    ignores.extend(excluded_items_to_ignore_patterns(cfg.get("excludedItems")))
+    modules = cfg.get("modules") or {}
+
+    if modules.get("config", True):
+        for fpath in (
+            paths.config_json_path,
+            paths.settings_json_path,
+            paths.config_dir / "hooks.json",
+            paths.config_dir / "mcp_config.json",
+        ):
+            if fpath.exists() and fpath.stat().st_mtime > last_epoch + 1.0:
+                return True
+
+    if modules.get("conversations", True) or modules.get("globalConversations", True):
+        wal_path = paths.conversation_summaries_db.with_name(paths.conversation_summaries_db.name + "-wal")
+        for db_p in (paths.conversation_summaries_db, wal_path):
+            if db_p.exists() and db_p.stat().st_mtime > last_epoch + 1.0:
+                return True
+
+    roots: list[tuple[Path, str]] = []
+    if modules.get("config", True):
+        roots.append((paths.config_dir / "rules", "config/rules"))
+        roots.append((paths.config_dir / "skills", "config/skills"))
+    if modules.get("agentsSkills", True):
+        roots.append((paths.agents_dir / "skills", "agents/skills"))
+    if modules.get("plugins", True):
+        roots.append((paths.config_dir / "plugins", "config/plugins"))
+    if modules.get("memories", True):
+        roots.append((paths.mempalace_dir, "mempalace"))
+        roots.append((paths.gemini_dir / "memories", "gemini/memories"))
+
     for root, prefix in roots:
         if not root.exists():
             continue
@@ -55,6 +79,8 @@ def _has_fast_local_changes(paths: SyncPaths, cfg: dict[str, Any]) -> bool:
             if not f.is_file():
                 continue
             rel = f.relative_to(root).as_posix()
+            if prefix == "config/plugins" and (rel == "agy-sync" or rel.startswith("agy-sync/")):
+                continue
             excluded, _ = is_excluded(f"{prefix}/{rel}", ignores)
             if not excluded and f.stat().st_mtime > last_epoch + 1.0:
                 return True
@@ -131,9 +157,10 @@ def evaluate_session_start(paths: SyncPaths | None = None) -> dict[str, Any]:
     if local_dirty:
         reasons.append("local config/skill changes detected since last sync")
 
+    target_label = "the private Git repository" if transport == "git-repo" else "Google Drive"
     msg = (
         f"[agy-sync] Multi-device sync is ON ({', '.join(reasons)}). "
-        "Use the `agy-sync` skill and `agy_sync_*` MCP tools to sync with Google Drive when ready or if the user asks."
+        f"Use the `agy-sync` skill and `agy_sync_*` MCP tools to sync with {target_label} when ready or if the user asks."
     )
     return {
         "injectSteps": [

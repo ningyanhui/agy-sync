@@ -119,7 +119,7 @@ def load_sync_config(paths: SyncPaths) -> dict[str, Any]:
 def save_sync_config(paths: SyncPaths, config: dict[str, Any]) -> Path:
     cfg_path = paths.sync_config_path
     cfg_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = cfg_path.with_suffix(".json.tmp")
+    tmp_path = cfg_path.with_name(f"{cfg_path.name}.{os.getpid()}.tmp")
     tmp_path.write_text(json.dumps(config, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     os.replace(tmp_path, cfg_path)
     return cfg_path

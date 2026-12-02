@@ -524,6 +524,8 @@ def build_secrets_bundle(
                 files_payload.update(prev_plain["files"])
             if isinstance(prev_plain.get("envVars"), dict):
                 env_payload.update({str(k): str(v) for k, v in prev_plain["envVars"].items()})
+        except (PassphraseRequiredError, PassphraseInvalidError) as exc:
+            return {"included": False, "needsPassphrase": True, "error": str(exc)}
         except Exception:
             pass
 
@@ -610,7 +612,10 @@ def apply_secrets_bundle(
         lp = file_id_to_local_path(paths, fid)
         if lp is None or not isinstance(fobj, dict):
             continue
-        raw = base64.b64decode(str(fobj.get("contentB64") or ""))
+        try:
+            raw = base64.b64decode(str(fobj.get("contentB64") or ""))
+        except Exception:
+            continue
         if not dry_run:
             lp.parent.mkdir(parents=True, exist_ok=True)
             tmp = lp.with_name(f"{lp.name}.{os.getpid()}.tmp")

@@ -523,7 +523,7 @@ def prepare_push(
 
     return {
         "ok": True,
-        "transport": "gdrive-cli",
+        "transport": transport,
         "driveRootName": sync_config.get("driveRootName", "AntigravitySync"),
         "driveRootFolderId": sync_config.get("driveRootFolderId", ""),
         "remoteFileIds": sync_config.get("remoteFileIds", {}),
@@ -642,6 +642,17 @@ def plan_pull(
     }
 
 
+def _logical_enabled_by_modules(logical: str, modules: dict[str, Any]) -> bool:
+    norm = logical.replace("\\", "/").lstrip("/")
+    if norm.startswith("config/plugins/"):
+        return bool(modules.get("plugins", True))
+    if norm.startswith("agents/skills/"):
+        return bool(modules.get("agentsSkills", True))
+    if norm.startswith(("mempalace/", "gemini/memories/")):
+        return bool(modules.get("memories", True))
+    return bool(modules.get("config", True))
+
+
 def apply_pull(
     paths: SyncPaths,
     sync_config: dict[str, Any],
@@ -693,7 +704,7 @@ def apply_pull(
             paths,
             "pre-pull",
             snapshot_targets,
-            include_summaries_db=bool(modules.get("conversations", True)),
+            include_summaries_db=bool(modules.get("conversations", True) or modules.get("globalConversations", True)),
         )
     else:
         snap_id = ""
@@ -726,7 +737,7 @@ def apply_pull(
                 config_changes.extend(chg)
                 if chg and not dry_run:
                     paths.config_json_path.parent.mkdir(parents=True, exist_ok=True)
-                    tmp_c = paths.config_json_path.with_suffix(".json.tmp")
+                    tmp_c = paths.config_json_path.with_name(f"{paths.config_json_path.name}.{os.getpid()}.tmp")
                     tmp_c.write_text(json.dumps(merged_cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
                     os.replace(tmp_c, paths.config_json_path)
 
@@ -735,6 +746,8 @@ def apply_pull(
                 if not is_safe_tar_member(m) or not m.name.startswith("files/"):
                     continue
                 logical = m.name[len("files/"):]
+                if not _logical_enabled_by_modules(logical, modules):
+                    continue
                 if any(item_key_matches_logical(tk, logical) for tk in remote_tombstones):
                     continue
                 excluded, _ = is_excluded(logical, ignores)
@@ -781,7 +794,24 @@ def apply_pull(
     conv_results: list[dict[str, Any]] = []
     conv_root = pull_dir / "conversations"
     if (modules.get("conversations", True) or modules.get("globalConversations", True)) and conv_root.exists():
+        indexed_rels: dict[str, str] = {}
+        conv_idx_file = pull_dir / "conversations-index.json"
+        if conv_idx_file.exists():
+            try:
+                raw_idx = json.loads(conv_idx_file.read_text(encoding="utf-8")).get("conversations") or {}
+                for cid_key, entry in raw_idx.items():
+                    if isinstance(entry, dict) and entry.get("archiveRel"):
+                        indexed_rels[str(cid_key)] = str(entry["archiveRel"])
+            except Exception:
+                indexed_rels = {}
+
         for arc in sorted(conv_root.rglob("*.tar.gz")):
+            cid_stem = arc.name[:-len(".tar.gz")] if arc.name.endswith(".tar.gz") else arc.stem
+            canonical_rel = indexed_rels.get(cid_stem)
+            if canonical_rel:
+                canonical_arc = pull_dir / canonical_rel
+                if canonical_arc.exists() and arc.resolve() != canonical_arc.resolve():
+                    continue
             res = import_conversation_archive(paths, sync_config, arc, local_projects, dry_run=dry_run)
             conv_results.append(res)
 

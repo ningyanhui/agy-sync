@@ -813,8 +813,15 @@ function startProgressPolling() {
         stopProgressPolling();
         await loadAll();
         const zh = activeLang() === 'zh';
+        const secRes = prog?.summary?.pull?.secrets;
         if (prog?.error) {
           showToast(prog.error);
+        } else if (secRes && (secRes.needsPassphrase || secRes.ok === false)) {
+          const msg = zh
+            ? '其余同步已完成，但加密密钥/环境变量解密失败：请到「密钥与环境变量」标签页填写或核对与另一台设备一致的同步口令后重新同步。'
+            : 'Sync finished, but encrypted secrets failed to decrypt: check your sync passphrase in the Secrets & Env tab and re-sync.';
+          showBanner(`<strong>${escapeHtml(msg)}</strong>`, 'danger');
+          showToast(msg);
         } else if (prog?.stage === 'done') {
           showToast(zh ? '双向同步已完成' : 'Sync completed');
         }
@@ -1067,7 +1074,7 @@ function renderProjects(state) {
     [`Git: ${counts.gitTotal ?? gitList.length}`, 'muted'],
     [`${activeLang() === 'zh' ? '双端共有' : 'Shared'}: ${counts.gitShared ?? 0}`, counts.gitShared > 0 ? 'ok' : 'muted'],
     [`${dict.status.excluded[0]}: ${counts.excludedCount ?? 0}`, counts.excludedCount > 0 ? 'warn' : 'muted'],
-  ].map(([lbl, cls]) => `<span class="badge ${cls}">${lbl}</span>`).join('');
+  ].map(([lbl, cls]) => `<span class="badge ${cls}">${escapeHtml(lbl)}</span>`).join('');
 
   document.getElementById('projectRootsChips').innerHTML = roots.map((r) => `
     <span class="badge muted">${escapeHtml(r)} <button type="button" data-rm-root="${escapeHtml(r)}" style="border:none;background:none;color:inherit;cursor:pointer;padding:0 2px;">×</button></span>
@@ -1206,10 +1213,11 @@ function renderProjects(state) {
 }
 
 function renderDepsAndSnapshots(deps, snapshots) {
-  const missingCount = (deps.missingMarketplacePlugins?.length || 0) +
+  const missingCount = (deps.missingRuntimes?.length || 0) +
+    (deps.missingMarketplacePlugins?.length || 0) +
     (deps.missingPackageDeps?.length || 0) +
     (deps.missingMcpExecutables?.length || 0) +
-    (deps.missingRuntimes?.length || 0);
+    (deps.pathRewritesNeeded?.length || 0);
   const badge = document.getElementById('depsBadge');
   badge.textContent = String(missingCount);
   badge.classList.toggle('hidden', missingCount === 0);
@@ -1220,6 +1228,9 @@ function renderDepsAndSnapshots(deps, snapshots) {
   ).join('');
 
   const parts = [];
+  if (deps.missingRuntimes?.length) {
+    parts.push(`<p><strong>Runtimes (${deps.missingRuntimes.length}):</strong> ${deps.missingRuntimes.map((r) => `${escapeHtml(r.runtime)} (<code>${escapeHtml(r.installHint || '')}</code>)`).join(', ')}</p>`);
+  }
   if (deps.missingMarketplacePlugins?.length) {
     parts.push(`<p><strong>Marketplace (${deps.missingMarketplacePlugins.length}):</strong> ${deps.missingMarketplacePlugins.map((m) => escapeHtml(m.dir)).join(', ')}</p>`);
   }
@@ -1228,6 +1239,9 @@ function renderDepsAndSnapshots(deps, snapshots) {
   }
   if (deps.missingMcpExecutables?.length) {
     parts.push(`<p><strong>MCP Executables (${deps.missingMcpExecutables.length}):</strong> ${deps.missingMcpExecutables.map((m) => escapeHtml(m.server)).join(', ')}</p>`);
+  }
+  if (deps.pathRewritesNeeded?.length) {
+    parts.push(`<p><strong>Cross-OS Path Rewrites (${deps.pathRewritesNeeded.length}):</strong> ${deps.pathRewritesNeeded.map((p) => escapeHtml(p)).join(', ')}</p>`);
   }
   if (!parts.length) {
     parts.push(`<p class="hint">${escapeHtml(t('depsHealthy'))}</p>`);
@@ -1330,9 +1344,11 @@ document.getElementById('syncNowBtn').addEventListener('click', async () => {
   btn.textContent = t('syncing');
   clearBanner();
   const zh = activeLang() === 'zh';
+  let keepDisabled = false;
   try {
     const res = await api('/api/sync-now', {});
     if (res.alreadyRunning) {
+      keepDisabled = true;
       renderProgressCard(res.progress);
       startProgressPolling();
       showToast(zh ? '同步正在进行中...' : 'Sync is already running...');
@@ -1340,6 +1356,7 @@ document.getElementById('syncNowBtn').addEventListener('click', async () => {
     }
 
     if (res.started && (res.mode === 'git-repo' || res.mode === 'drive-folder')) {
+      keepDisabled = true;
       renderProgressCard(res.progress);
       startProgressPolling();
       showToast(zh ? '已开始后台双向同步' : 'Started background sync');
@@ -1394,8 +1411,10 @@ document.getElementById('syncNowBtn').addEventListener('click', async () => {
   } catch (e) {
     showToast(e.message);
   } finally {
-    btn.disabled = false;
-    btn.textContent = t('syncNow');
+    if (!keepDisabled) {
+      btn.disabled = false;
+      btn.textContent = t('syncNow');
+    }
   }
 });
 

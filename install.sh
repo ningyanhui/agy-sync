@@ -32,5 +32,5 @@ chmod +x "$TARGET_DIR/scripts/run-python.mjs" "$TARGET_DIR/install.sh" 2>/dev/nu
 
 echo "Installed agy-sync successfully to $TARGET_DIR!"
 echo "Next steps:"
-echo "  1. Ensure the official 'gdrive' plugin is enabled and signed in with the same Google account."
+echo "  1. Open the Antigravity Sync sidecar panel and choose Private Git Repo (recommended) or Google Drive."
 echo "  2. In Antigravity, ask: '开启多设备同步并检查当前同步状态'"
