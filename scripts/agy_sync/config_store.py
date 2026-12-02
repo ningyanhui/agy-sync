@@ -46,6 +46,8 @@ def default_sync_config(os_name: str | None = None) -> dict[str, Any]:
         "driveRootName": "AntigravitySync",
         "driveRootFolderId": "",
         "driveFolderPath": "",
+        "gitRepoUrl": "",
+        "gitBranch": "main",
         "gdriveAccount": "",
         "pullIntervalMinutes": 30,
         "uiLanguage": "auto",

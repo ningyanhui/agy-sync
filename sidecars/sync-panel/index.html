@@ -94,8 +94,9 @@
             <label>
               <span data-i18n="transportModeLabel">传输模式</span>
               <select id="transportSelect">
-                <option value="gdrive-cli" data-i18n="transportGdriveCli">官方 gdrive 插件账号 (对话内同步)</option>
+                <option value="git-repo" data-i18n="transportGitRepo">私有 Git 仓库 (推荐 · 纯后台零会话免装盘)</option>
                 <option value="drive-folder" data-i18n="transportDriveFolder">Google Drive 桌面端本地目录 (纯后台免授权)</option>
+                <option value="gdrive-cli" data-i18n="transportGdriveCli">官方 gdrive 插件账号 (当前对话内同步)</option>
               </select>
             </label>
             <label>
@@ -106,6 +107,23 @@
               <span data-i18n="driveFolderLabel">Google Drive 本地同步目录路径</span>
               <input type="text" id="driveFolderInput" data-i18n-placeholder="driveFolderPh" placeholder="例如 G:\My Drive 或 ~/Library/CloudStorage/GoogleDrive-..." />
             </label>
+          </div>
+
+          <div id="gitRepoPanel" class="hidden" style="margin-top:12px; padding-top:12px; border-top:1px solid var(--sync-border);">
+            <div class="form-grid">
+              <label>
+                <span data-i18n="gitRepoUrlLabel">私有 Git 仓库地址 (GitHub / GitLab / Gitee)</span>
+                <input type="text" id="gitRepoUrlInput" placeholder="https://github.com/your-name/agy-sync-data.git" />
+              </label>
+              <label>
+                <span data-i18n="gitBranchLabel">同步分支</span>
+                <input type="text" id="gitBranchInput" value="main" />
+              </label>
+            </div>
+            <div class="btn-group" style="margin-top:8px; align-items:center;">
+              <button id="createGhRepoBtn" class="btn" data-i18n="createGhRepoBtn">用 gh 一键创建私有仓库</button>
+              <span class="hint" data-i18n="gitRepoHint">两台电脑填同一个私有仓库地址即可，纯后台 0 会话同步。</span>
+            </div>
           </div>
 
           <div class="card-actions">

@@ -53,7 +53,13 @@ const I18N = {
     subtitleOn: (mode) => `多设备同步已开启 (${mode})`,
     subtitleOff: '多设备同步当前已关闭，打开右上角开关即可启用',
     modeDriveFolder: '本地 Drive 目录',
+    modeGitRepo: '私有 Git 仓库',
     modeGdriveCli: '官方 gdrive 插件',
+    transportGitRepo: '私有 Git 仓库 (推荐 · 纯后台零会话免装盘)',
+    gitRepoUrlLabel: '私有 Git 仓库地址 (GitHub / GitLab / Gitee)',
+    gitBranchLabel: '同步分支',
+    createGhRepoBtn: '用 gh 一键创建私有仓库',
+    gitRepoHint: '两台电脑填同一个私有仓库地址即可，纯后台 0 会话同步。',
     unitItems: '项',
     unitFiles: '文件',
     neverPulled: '尚未拉取',
@@ -179,7 +185,13 @@ const I18N = {
     subtitleOn: (mode) => `Multi-device sync is ON (${mode})`,
     subtitleOff: 'Multi-device sync is OFF — toggle Master Sync to enable',
     modeDriveFolder: 'Local Drive Folder',
+    modeGitRepo: 'Private Git Repo',
     modeGdriveCli: 'Official gdrive plugin',
+    transportGitRepo: 'Private Git Repo (Recommended · Background, Zero Chats)',
+    gitRepoUrlLabel: 'Private Git Repo URL (GitHub / GitLab / Gitee)',
+    gitBranchLabel: 'Sync Branch',
+    createGhRepoBtn: 'Create Private GitHub Repo via gh',
+    gitRepoHint: 'Use the same private repo URL on all devices for pure background sync.',
     unitItems: 'items',
     unitFiles: 'files',
     neverPulled: 'Never pulled',
@@ -270,6 +282,7 @@ const ROUTE_TO_ACTION = {
   '/api/remove-device': 'remove_device',
   '/api/cancel-device-removal': 'cancel_device_removal',
   '/api/auto-sync-tick': 'auto_sync_tick',
+  '/api/create-private-git-repo': 'create_private_git_repo',
   '/api/toggle-secret-file': 'toggle_secret_file',
   '/api/toggle-secret-env': 'toggle_secret_env',
   '/api/add-secret-file': 'add_secret_file',
@@ -382,7 +395,9 @@ function renderState(state) {
   badge.textContent = `${cfg.os || 'os'} · ${cfg.deviceName || cfg.deviceId || ''}`;
   badge.className = `badge ${cfg.syncEnabled ? 'ok' : 'muted'}`;
 
-  const modeLabel = cfg.transport === 'drive-folder' ? t('modeDriveFolder') : t('modeGdriveCli');
+  const modeLabel = cfg.transport === 'git-repo'
+    ? t('modeGitRepo')
+    : (cfg.transport === 'drive-folder' ? t('modeDriveFolder') : t('modeGdriveCli'));
   document.getElementById('syncSubtitle').textContent = cfg.syncEnabled
     ? t('subtitleOn', modeLabel)
     : t('subtitleOff');
@@ -425,10 +440,13 @@ function renderState(state) {
   });
 
   const trSelect = document.getElementById('transportSelect');
-  trSelect.value = cfg.transport === 'drive-folder' ? 'drive-folder' : 'gdrive-cli';
+  trSelect.value = ['git-repo', 'drive-folder', 'gdrive-cli'].includes(cfg.transport) ? cfg.transport : 'gdrive-cli';
   document.getElementById('intervalInput').value = cfg.pullIntervalMinutes || 30;
   document.getElementById('driveFolderInput').value = cfg.driveFolderPath || '';
+  document.getElementById('gitRepoUrlInput').value = cfg.gitRepoUrl || '';
+  document.getElementById('gitBranchInput').value = cfg.gitBranch || 'main';
   document.getElementById('driveFolderRow').classList.toggle('hidden', trSelect.value !== 'drive-folder');
+  document.getElementById('gitRepoPanel').classList.toggle('hidden', trSelect.value !== 'git-repo');
 
   const alertTotal = (rec.pendingDeletions?.length || 0) + (rec.pendingConflicts?.length || 0);
   const recBadge = document.getElementById('reconcileBadge');
@@ -1268,6 +1286,22 @@ document.getElementById('masterToggle').addEventListener('change', async (e) => 
 
 document.getElementById('transportSelect').addEventListener('change', (e) => {
   document.getElementById('driveFolderRow').classList.toggle('hidden', e.target.value !== 'drive-folder');
+  document.getElementById('gitRepoPanel').classList.toggle('hidden', e.target.value !== 'git-repo');
+});
+
+document.getElementById('createGhRepoBtn')?.addEventListener('click', async () => {
+  const zh = activeLang() === 'zh';
+  const btn = document.getElementById('createGhRepoBtn');
+  btn.disabled = true;
+  try {
+    const next = await api('/api/create-private-git-repo', { repoName: 'agy-sync-data' });
+    renderState(next);
+    showToast(zh ? `已绑定私有仓库: ${next.actionResult?.repoUrl || ''}` : `Configured private repo: ${next.actionResult?.repoUrl || ''}`);
+  } catch (e) {
+    showToast(e.message);
+  } finally {
+    btn.disabled = false;
+  }
 });
 
 document.getElementById('saveTransportBtn').addEventListener('click', async () => {
@@ -1276,6 +1310,8 @@ document.getElementById('saveTransportBtn').addEventListener('click', async () =
       transport: document.getElementById('transportSelect').value,
       pullIntervalMinutes: Number(document.getElementById('intervalInput').value) || 30,
       driveFolderPath: document.getElementById('driveFolderInput').value.trim(),
+      gitRepoUrl: document.getElementById('gitRepoUrlInput').value.trim(),
+      gitBranch: document.getElementById('gitBranchInput').value.trim() || 'main',
     });
     renderState(next);
     showToast(activeLang() === 'zh' ? '连接设置已保存' : 'Saved');
@@ -1299,7 +1335,7 @@ document.getElementById('syncNowBtn').addEventListener('click', async () => {
       return;
     }
 
-    if (res.started && res.mode === 'drive-folder') {
+    if (res.started && (res.mode === 'git-repo' || res.mode === 'drive-folder')) {
       renderProgressCard(res.progress);
       startProgressPolling();
       showToast(zh ? '已开始后台双向同步' : 'Started background sync');
@@ -1307,17 +1343,47 @@ document.getElementById('syncNowBtn').addEventListener('click', async () => {
     }
 
     if (res.requiresBackgroundMode) {
+      let sentToCurrent = false;
+      try {
+        if (typeof window.__AGY_MCP_APP_SEND_MESSAGE__ === 'function') {
+          await window.__AGY_MCP_APP_SEND_MESSAGE__(res.prompt);
+          sentToCurrent = true;
+        } else if (window.sidecar?.conversationId && window.sidecar?.agent?.sendMessage) {
+          await window.sidecar.agent.sendMessage(res.prompt);
+          sentToCurrent = true;
+        }
+      } catch {}
+
+      if (sentToCurrent) {
+        showToast(zh ? '已发送到当前对话执行同步（未新建会话）' : 'Sent sync request to current conversation');
+        return;
+      }
+
       showBanner(
         `<div class="card-head" style="align-items:center;">
           <div style="min-width:0;flex:1;">
-            <strong>${zh ? '当前为「官方 gdrive 插件」模式，已禁止自动新建同步会话' : 'Auto-creating sync conversations is disabled in gdrive-cli mode'}</strong>
-            <div class="row-sub" style="margin-top:4px;">${zh ? '如需点击按钮纯后台无会话一键同步并查看实时进度条，请在下方「Google Drive 传输与频率」中切换为「Google Drive 桌面端本地目录」（完全免配置 OAuth）。使用官方 gdrive 插件时请直接在当前对话里让 Agent 同步。' : 'Switch Transport Mode below to Google Drive Desktop folder for zero-OAuth background sync with live progress bar, or ask the Agent in chat when using the official gdrive plugin.'}</div>
+            <strong>${zh ? '当前为「官方 gdrive 插件」模式（左侧全局视图无绑定对话）' : 'Official gdrive plugin mode (no bound conversation in global view)'}</strong>
+            <div class="row-sub" style="margin-top:4px;">${zh ? '可点击右侧「复制同步指令」在任意对话发送，或切换为「私有 Git 仓库」实现免装 Drive 桌面端、纯后台 0 会话一键同步：' : 'Copy the sync prompt to any chat, or switch to Private Git Repo for zero-chat background sync:'}</div>
           </div>
-          <button id="goToTransportBtn" class="btn primary">${zh ? '去设置同步目录' : 'Configure Drive Folder'}</button>
+          <div class="btn-group">
+            <button id="copySyncPromptBtn" class="btn">${zh ? '复制同步指令' : 'Copy Prompt'}</button>
+            <button id="goToGitRepoBtn" class="btn primary">${zh ? '切换私有 Git 仓库' : 'Use Private Git Repo'}</button>
+          </div>
         </div>`
       );
-      document.getElementById('goToTransportBtn')?.addEventListener('click', () => {
+      document.getElementById('copySyncPromptBtn')?.addEventListener('click', async () => {
+        try {
+          await navigator.clipboard.writeText(res.prompt);
+          showToast(zh ? '已复制同步指令' : 'Prompt copied');
+        } catch {}
+      });
+      document.getElementById('goToGitRepoBtn')?.addEventListener('click', () => {
         document.querySelector('.tab[data-tab="overview"]')?.click();
+        const sel = document.getElementById('transportSelect');
+        if (sel) {
+          sel.value = 'git-repo';
+          sel.dispatchEvent(new Event('change'));
+        }
         document.getElementById('transportCard')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
       });
     }

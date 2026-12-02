@@ -52,8 +52,10 @@ TOOLS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "syncEnabled": {"type": "boolean"},
-                "transport": {"type": "string", "enum": ["gdrive-cli", "drive-folder"]},
+                "transport": {"type": "string", "enum": ["gdrive-cli", "git-repo", "drive-folder"]},
                 "driveFolderPath": {"type": "string"},
+                "gitRepoUrl": {"type": "string"},
+                "gitBranch": {"type": "string"},
                 "driveRootFolderId": {"type": "string"},
                 "driveRootName": {"type": "string"},
                 "gdriveAccount": {"type": "string"},
@@ -251,7 +253,7 @@ def handle_tool_call(name: str, args: dict[str, Any], paths: SyncPaths | None = 
         return state
 
     if name == "agy_sync_configure":
-        for key in ("syncEnabled", "transport", "driveFolderPath", "driveRootFolderId", "driveRootName", "gdriveAccount", "pullIntervalMinutes", "uiLanguage", "ignorePatterns"):
+        for key in ("syncEnabled", "transport", "driveFolderPath", "gitRepoUrl", "gitBranch", "driveRootFolderId", "driveRootName", "gdriveAccount", "pullIntervalMinutes", "uiLanguage", "ignorePatterns"):
             if key in args and args[key] is not None:
                 cfg[key] = args[key]
         if "modules" in args and isinstance(args["modules"], dict):

@@ -18,7 +18,8 @@
 
 ## Key Features
 
-- **2 Google Drive Transport Modes**:
+- **3 Sync Transport Modes**:
+  - **Private Git Repo (`git-repo`, Recommended)**: Sync via your own private GitHub/GitLab/Gitee repo (with 1-click `gh` creation) — **zero Drive Desktop install, zero OAuth, zero chats**, pure background execution with live 5-stage progress bar.
   - **Local Drive Folder (`drive-folder`)**: Direct sync via Google Drive for Desktop — **zero OAuth setup**, pure background execution with live 5-stage progress bar and silent auto-sync.
   - **Official `gdrive` plugin (`gdrive-cli`)**: Zero OAuth setup inside Antigravity conversations.
 - **4-Tab Visual Control Center** (with Light/Dark theme adaptation & live `中 / EN` toggle):

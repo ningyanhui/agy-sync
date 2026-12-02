@@ -77,7 +77,10 @@ def evaluate_session_start(paths: SyncPaths | None = None) -> dict[str, Any]:
 
     transport = str(cfg.get("transport") or "gdrive-cli")
     drive_folder = str(cfg.get("driveFolderPath") or "").strip()
-    bg_ready = transport == "drive-folder" and bool(drive_folder)
+    git_repo_url = str(cfg.get("gitRepoUrl") or "").strip()
+    bg_ready = (transport == "git-repo" and bool(git_repo_url)) or (
+        transport == "drive-folder" and bool(drive_folder)
+    )
     if bg_ready:
         if not read_progress(paths).get("running"):
             update_progress(

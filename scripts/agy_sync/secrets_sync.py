@@ -30,6 +30,8 @@ MANAGED_ZSHRC_END = "# <<< agy-sync env <<<"
 
 KNOWN_PORTABLE_PLUGIN_DATA_FILES = [
     "plugin_data/agy-powertools/ai-providers.json",
+    "home/.qbi/config.yaml",
+    "home/.lark-cli/config.json",
 ]
 
 ENV_NAME_PATTERNS = (
@@ -225,6 +227,12 @@ def _extract_key_names(fpath: Path) -> list[str]:
             if isinstance(obj, dict):
                 return [str(k) for k in list(obj.keys())[:15]]
             return []
+        if fpath.suffix.lower() in (".yaml", ".yml"):
+            ykeys: list[str] = []
+            for line in txt.splitlines():
+                if line and not line.startswith((" ", "\t", "#")) and ":" in line:
+                    ykeys.append(line.split(":", 1)[0].strip())
+            return ykeys[:15]
         keys: list[str] = []
         for line in txt.splitlines():
             s = line.strip()

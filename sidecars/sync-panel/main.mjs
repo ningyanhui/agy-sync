@@ -109,6 +109,7 @@ for (const [route, action] of [
   ['/api/remove-device', 'remove_device'],
   ['/api/cancel-device-removal', 'cancel_device_removal'],
   ['/api/auto-sync-tick', 'auto_sync_tick'],
+  ['/api/create-private-git-repo', 'create_private_git_repo'],
   ['/api/toggle-secret-file', 'toggle_secret_file'],
   ['/api/toggle-secret-env', 'toggle_secret_env'],
   ['/api/add-secret-file', 'add_secret_file'],

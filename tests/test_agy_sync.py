@@ -831,5 +831,80 @@ class TestAgySync(unittest.TestCase):
             os.environ.pop("ARK_API_KEY", None)
 
 
+    def test_git_repo_transport_two_machines_end_to_end(self) -> None:
+        from agy_sync.git_transport import run_git_repo_sync
+        from agy_sync.reconcile import list_connected_devices
+        from agy_sync.secrets_sync import build_secrets_view
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bare_repo = root / "remote.git"
+            bare_repo.mkdir()
+            init_res = subprocess.run(["git", "init", "--bare", str(bare_repo)], capture_output=True, text=True, check=False)
+            self.assertEqual(init_res.returncode, 0, msg=init_res.stderr)
+
+            win_paths = SyncPaths.discover(home_dir=root / "win_home")
+            mac_paths = SyncPaths.discover(home_dir=root / "mac_home")
+
+            (win_paths.config_dir / "rules").mkdir(parents=True)
+            (win_paths.config_dir / "rules" / "git-sync.md").write_text("git sync rule v1", encoding="utf-8")
+            (win_paths.agents_dir / "skills" / "demo-skill").mkdir(parents=True)
+            (win_paths.agents_dir / "skills" / "demo-skill" / "SKILL.md").write_text("# demo skill", encoding="utf-8")
+
+            # Verify ~/.qbi/config.yaml discovery & YAML key extraction
+            qbi_cfg = win_paths.home_dir / ".qbi" / "config.yaml"
+            qbi_cfg.parent.mkdir(parents=True)
+            qbi_cfg.write_text("server_domain: https://bi.example.com\napi_key: secret-123\n", encoding="utf-8")
+
+            win_cfg = load_sync_config(win_paths)
+            win_cfg.update({
+                "deviceId": "pc-win",
+                "deviceName": "CQ-WIN",
+                "os": "windows",
+                "syncEnabled": True,
+                "transport": "git-repo",
+                "gitRepoUrl": str(bare_repo),
+                "gitBranch": "main",
+            })
+            save_sync_config(win_paths, win_cfg)
+
+            sv = build_secrets_view(win_paths, win_cfg)
+            qbi_item = [x for x in sv["pluginFiles"] if x["fileId"] == "home/.qbi/config.yaml"]
+            self.assertEqual(len(qbi_item), 1)
+            self.assertIn("api_key", qbi_item[0]["keyNames"])
+
+            res1 = run_git_repo_sync(win_paths, win_cfg)
+            self.assertTrue(res1["ok"])
+            self.assertTrue(res1["push"]["pushed"])
+
+            mac_cfg = load_sync_config(mac_paths)
+            mac_cfg.update({
+                "deviceId": "pc-mac",
+                "deviceName": "HOME-MAC",
+                "os": "darwin",
+                "syncEnabled": True,
+                "transport": "git-repo",
+                "gitRepoUrl": str(bare_repo),
+                "gitBranch": "main",
+            })
+            save_sync_config(mac_paths, mac_cfg)
+
+            res2 = run_git_repo_sync(mac_paths, mac_cfg)
+            self.assertTrue(res2["ok"])
+            self.assertEqual((mac_paths.config_dir / "rules" / "git-sync.md").read_text(encoding="utf-8"), "git sync rule v1")
+            self.assertEqual((mac_paths.agents_dir / "skills" / "demo-skill" / "SKILL.md").read_text(encoding="utf-8"), "# demo skill")
+
+            devs_on_mac = {d["deviceId"] for d in list_connected_devices(mac_paths, load_sync_config(mac_paths))}
+            self.assertEqual(devs_on_mac, {"pc-win", "pc-mac"})
+
+            # Mac updates rule and pushes back -> Windows pulls cleanly with zero git conflicts
+            (mac_paths.config_dir / "rules" / "git-sync.md").write_text("git sync rule v2", encoding="utf-8")
+            res3 = run_git_repo_sync(mac_paths, load_sync_config(mac_paths))
+            self.assertTrue(res3["ok"])
+            res4 = run_git_repo_sync(win_paths, load_sync_config(win_paths))
+            self.assertTrue(res4["ok"])
+            self.assertEqual((win_paths.config_dir / "rules" / "git-sync.md").read_text(encoding="utf-8"), "git sync rule v2")
+
+
 if __name__ == "__main__":
     unittest.main()

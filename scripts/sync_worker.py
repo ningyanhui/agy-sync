@@ -13,6 +13,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 from agy_sync.bundle_sync import apply_pull, plan_pull, prepare_push  # noqa: E402
 from agy_sync.config_store import load_sync_config, utc_now_iso  # noqa: E402
+from agy_sync.git_transport import run_git_repo_sync  # noqa: E402
 from agy_sync.paths import SyncPaths  # noqa: E402
 from agy_sync.progress import update_progress  # noqa: E402
 
@@ -36,7 +37,9 @@ def run_worker(paths: SyncPaths, transport_override: str = "") -> int:
     )
 
     try:
-        if transport == "drive-folder":
+        if transport == "git-repo":
+            res = run_git_repo_sync(paths, cfg)
+        elif transport == "drive-folder":
             folder = (cfg.get("driveFolderPath") or "").strip()
             if not folder:
                 raise RuntimeError("Drive folder path is not configured.")

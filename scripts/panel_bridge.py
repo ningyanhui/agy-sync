@@ -18,6 +18,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 from agy_sync.bundle_sync import apply_pull, prepare_push, scan_local_state  # noqa: E402
 from agy_sync.config_store import load_sync_config, save_sync_config, utc_now_iso  # noqa: E402
 from agy_sync.deps_provisioner import check_dependencies, install_dependencies  # noqa: E402
+from agy_sync.git_transport import create_private_github_repo  # noqa: E402
 from agy_sync.paths import SyncPaths  # noqa: E402
 from agy_sync.progress import clear_progress, read_progress, update_progress  # noqa: E402
 from agy_sync.project_matcher import build_projects_view, discover_local_projects, inspect_local_project  # noqa: E402
@@ -68,6 +69,11 @@ def _build_state(paths: SyncPaths) -> dict[str, Any]:
 def _can_run_background_sync(paths: SyncPaths, cfg: dict[str, Any]) -> tuple[bool, str]:
     transport = str(cfg.get("transport") or "gdrive-cli")
     drive_folder = str(cfg.get("driveFolderPath") or "").strip()
+    git_repo_url = str(cfg.get("gitRepoUrl") or "").strip()
+    if transport == "git-repo":
+        if not git_repo_url:
+            return False, "Private Git repository URL is not configured."
+        return True, transport
     if transport == "drive-folder":
         if not drive_folder:
             return False, "Drive folder path is not configured."
@@ -165,6 +171,8 @@ def dispatch(action: str, args: dict[str, Any], paths: SyncPaths | None = None) 
             "syncEnabled",
             "transport",
             "driveFolderPath",
+            "gitRepoUrl",
+            "gitBranch",
             "driveRootFolderId",
             "driveRootName",
             "gdriveAccount",
@@ -367,7 +375,7 @@ def dispatch(action: str, args: dict[str, Any], paths: SyncPaths | None = None) 
                 "progress": cur_prog,
             }
 
-        if transport == "drive-folder":
+        if transport in ("git-repo", "drive-folder"):
             can_bg, err_or_mode = _can_run_background_sync(paths, cfg)
             if not can_bg:
                 return {"ok": False, "error": err_or_mode}
@@ -379,12 +387,22 @@ def dispatch(action: str, args: dict[str, Any], paths: SyncPaths | None = None) 
                 "progress": prog,
             }
 
+        prompt = "请使用 agy-sync 技能立即与 Google Drive 执行一次完整双向同步（先拉取并应用更新、自动安装缺失依赖，再推送本机最新变更）。"
         return {
             "ok": True,
             "requiresBackgroundMode": True,
             "mode": "gdrive-cli",
+            "prompt": prompt,
             "progress": cur_prog,
         }
+
+    if action == "create_private_git_repo":
+        res = create_private_github_repo(paths, repo_name=str(args.get("repoName") or "agy-sync-data"))
+        if not res.get("ok"):
+            return res
+        state = _build_state(paths)
+        state["actionResult"] = res
+        return state
 
     if action == "toggle_secret_file":
         res = toggle_secret_file(paths, cfg, str(args.get("fileId") or ""), bool(args.get("allowed", False)))

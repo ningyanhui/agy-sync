@@ -2,6 +2,15 @@
 
 All notable changes to `agy-sync` are documented in this file.
 
+## [1.6.0] - 2026-12-02
+
+### Added
+- **Private Git Repository Transport (`git-repo`)**: Pure background two-way sync via any private GitHub / GitLab / Gitee repository (`git_transport.py`), with 1-click **Create Private GitHub Repo via `gh`**, zero Drive Desktop installation, zero chat conversations, 5-stage progress bar, and background auto-sync.
+- **CLI Config Auto-Discovery**: Automatically discovers `~/.qbi/config.yaml` and `~/.lark-cli/config.json` (with YAML top-level key extraction) in the **Secrets & Env** tab.
+
+### Improved
+- **`gdrive-cli` One-Click Sync UX**: Clicking **Sync Now** in the right auxiliary pane now dispatches directly to the **current** bound conversation (never spawns a new chat); clicking in the left global view provides a 1-click **Copy Prompt** button alongside a shortcut to switch to `git-repo`.
+
 ## [1.5.0] - 2026-12-02
 
 ### Added
