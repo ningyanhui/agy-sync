@@ -1,0 +1,18 @@
+{
+  "name": "agy-sync",
+  "displayName": "Antigravity Sync",
+  "version": "1.0.0",
+  "description": "Cross-device Antigravity synchronization via Google Drive for Windows and macOS with a visual Sidecar & MCP App control panel: syncs configs, rules, skills, plugins, memories, shared-project conversations, itemized reconciliation, tombstone deletion confirmation, and auto-installs missing dependencies.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Enable multi-device sync and check current sync status",
+    "Run a full two-way sync with Google Drive now",
+    "Check and auto-install missing plugin and MCP dependencies"
+  ],
+  "author": {
+    "name": "ningyanhui",
+    "url": "https://github.com/ningyanhui"
+  },
+  "homepage": "https://github.com/ningyanhui/agy-sync",
+  "repository": "https://github.com/ningyanhui/agy-sync"
+}

@@ -1,0 +1,12 @@
+{
+  "agy-sync-session-check": {
+    "enabled": true,
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "node ./scripts/run-python.mjs ./scripts/session_start_hook.py",
+        "timeout": 5
+      }
+    ]
+  }
+}

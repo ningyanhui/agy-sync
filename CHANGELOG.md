@@ -1,0 +1,17 @@
+# Changelog
+
+All notable changes to `agy-sync` are documented in this file.
+
+## [1.0.0] - 2026-12-02
+
+### Added
+- **Cross-Device Sync Engine (Pure Python Stdlib)**: Synchronize Rules, Skills (`~/.gemini/config/skills` and `~/.agents/skills`), Hooks, MCP configs, custom plugin source, portable `config.json` fields, `~/.mempalace/` memories, and SQLite conversations via Google Drive (`gdrive` CLI or local Google Drive Desktop folder).
+- **Visual Control Center (Sidecar + Native Left-Sidebar MCP App)**:
+  - 4-tab UI (`Overview`, `Skills & Plugins`, `Projects`, `Deps & Rollback`) with Light/Dark high-contrast theme support and live `中 / EN` language switching.
+  - Auto-separated **Plugins**, **Rules**, and **Skills** cards with batch `Sync All` / `Local Only All` toggles.
+  - Git Remote sub-repo discovery, cross-OS non-Git project alias binding, and per-project sync switches.
+- **Safety & Cross-OS Provisioning**:
+  - Automatic pre-pull/pre-delete local snapshots with 1-click rollback (`agy_sync_rollback`).
+  - Default exclusion of `.env`, `*.local.json`, tokens, `auth.json`, `node_modules/`, `.venv/`, and binaries, plus Zip-Slip tar extraction validation.
+  - Tombstone deletion tracking with panel confirmation (never silently deletes local items).
+  - Automatic foreign-OS path rewriting and missing dependency installation (`npm`, Python `.venv`, `uv tool`) plus `<plugin-card>` recommendations for missing Marketplace plugins.

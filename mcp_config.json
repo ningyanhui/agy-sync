@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "agy-sync": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/scripts/run-python.mjs",
+        "${PLUGIN_ROOT}/scripts/mcp_server.py"
+      ],
+      "env": {
+        "PYTHONUTF8": "1"
+      }
+    }
+  }
+}

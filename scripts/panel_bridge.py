@@ -1,0 +1,231 @@
+"""Single-shot JSON CLI bridge invoked by the Sidecar Web UI backend."""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+from agy_sync.bundle_sync import apply_pull, prepare_push, scan_local_state  # noqa: E402
+from agy_sync.config_store import load_sync_config, save_sync_config  # noqa: E402
+from agy_sync.deps_provisioner import check_dependencies, install_dependencies  # noqa: E402
+from agy_sync.paths import SyncPaths  # noqa: E402
+from agy_sync.project_matcher import build_projects_view, discover_local_projects, inspect_local_project  # noqa: E402
+from agy_sync.reconcile import (  # noqa: E402
+    reconcile_inventory,
+    resolve_item_conflict,
+    resolve_remote_deletion,
+    toggle_item_exclusion,
+)
+from agy_sync.snapshots import list_snapshots, rollback_snapshot  # noqa: E402
+
+
+def _build_state(paths: SyncPaths) -> dict[str, Any]:
+    cfg = load_sync_config(paths)
+    status = scan_local_state(paths, cfg)
+    reconciliation = reconcile_inventory(paths, cfg)
+    deps = check_dependencies(paths)
+    snapshots = list_snapshots(paths)
+    return {
+        "ok": True,
+        "status": status,
+        "config": cfg,
+        "reconciliation": reconciliation,
+        "projects": status.get("localProjects", []),
+        "projectsView": build_projects_view(paths, cfg),
+        "dependencies": deps,
+        "snapshots": snapshots,
+    }
+
+
+def dispatch(action: str, args: dict[str, Any], paths: SyncPaths | None = None) -> dict[str, Any]:
+    paths = paths or SyncPaths.discover()
+    cfg = load_sync_config(paths)
+
+    if action == "state":
+        return _build_state(paths)
+
+    if action == "configure":
+        for key in (
+            "syncEnabled",
+            "transport",
+            "driveFolderPath",
+            "driveRootFolderId",
+            "driveRootName",
+            "gdriveAccount",
+            "pullIntervalMinutes",
+            "uiLanguage",
+            "ignorePatterns",
+        ):
+            if key in args and args[key] is not None:
+                cfg[key] = args[key]
+        if "modules" in args and isinstance(args["modules"], dict):
+            mods = dict(cfg.get("modules") or {})
+            for mk, mv in args["modules"].items():
+                mods[mk] = bool(mv)
+            cfg["modules"] = mods
+        save_sync_config(paths, cfg)
+        return _build_state(paths)
+
+    if action == "toggle_item":
+        res = toggle_item_exclusion(
+            paths,
+            cfg,
+            str(args.get("itemKey") or ""),
+            bool(args.get("excluded", False)),
+        )
+        state = _build_state(paths)
+        state["actionResult"] = res
+        return state
+
+    if action == "toggle_items_batch":
+        keys = [str(k) for k in (args.get("itemKeys") or []) if k]
+        excluded = bool(args.get("excluded", False))
+        exc = dict(cfg.get("excludedItems") or {"skills": [], "plugins": [], "rules": []})
+        for key in keys:
+            bucket = (
+                "skills" if key.startswith(("agents-skill:", "config-skill:"))
+                else ("plugins" if key.startswith(("custom-plugin:", "marketplace-plugin:")) else "rules")
+            )
+            cur = list(exc.get(bucket) or [])
+            if excluded and key not in cur:
+                cur.append(key)
+            elif not excluded and key in cur:
+                cur.remove(key)
+            exc[bucket] = sorted(set(cur))
+        cfg["excludedItems"] = exc
+        save_sync_config(paths, cfg)
+        state = _build_state(paths)
+        state["actionResult"] = {"ok": True, "updatedCount": len(keys), "excluded": excluded}
+        return state
+
+    if action == "resolve_item":
+        item_key = str(args.get("itemKey") or "")
+        kind = str(args.get("kind") or "")
+        choice = str(args.get("action") or "")
+        if kind == "deletion":
+            res = resolve_remote_deletion(paths, cfg, item_key, choice)
+        elif kind == "conflict":
+            res = resolve_item_conflict(paths, cfg, item_key, choice)
+        else:
+            res = {"ok": False, "error": f"Unknown resolve kind: {kind}"}
+        state = _build_state(paths)
+        state["actionResult"] = res
+        return state
+
+    if action == "bind_project":
+        local_path = str(args.get("localPath") or "").strip()
+        cid = str(args.get("canonicalProjectId") or "").strip()
+        if not local_path:
+            return {"ok": False, "error": "localPath is required"}
+        p = Path(local_path).expanduser()
+        if not p.exists() or not p.is_dir():
+            return {"ok": False, "error": f"Directory does not exist: {local_path}"}
+        if not cid:
+            cid = inspect_local_project(p)["canonicalId"]
+        bindings = dict(cfg.get("projectBindings") or {})
+        bindings[cid] = str(p)
+        cfg["projectBindings"] = bindings
+        save_sync_config(paths, cfg)
+        state = _build_state(paths)
+        state["actionResult"] = {"ok": True, "canonicalProjectId": cid, "localPath": str(p)}
+        return state
+
+    if action == "unbind_project":
+        cid = str(args.get("canonicalProjectId") or "").strip()
+        bindings = dict(cfg.get("projectBindings") or {})
+        bindings.pop(cid, None)
+        cfg["projectBindings"] = bindings
+        save_sync_config(paths, cfg)
+        return _build_state(paths)
+
+    if action == "add_project_root":
+        root_path = str(args.get("localPath") or "").strip()
+        p = Path(root_path).expanduser()
+        if not root_path or not p.exists() or not p.is_dir():
+            return {"ok": False, "error": f"Directory does not exist: {root_path}"}
+        roots = list(cfg.get("knownProjectRoots") or [])
+        if str(p) not in roots:
+            roots.append(str(p))
+        cfg["knownProjectRoots"] = roots
+        save_sync_config(paths, cfg)
+        return _build_state(paths)
+
+    if action == "remove_project_root":
+        root_path = str(args.get("localPath") or "").strip()
+        cfg["knownProjectRoots"] = [r for r in (cfg.get("knownProjectRoots") or []) if r != root_path]
+        save_sync_config(paths, cfg)
+        return _build_state(paths)
+
+    if action == "toggle_project":
+        cid = str(args.get("canonicalProjectId") or "").strip()
+        excluded = bool(args.get("excluded", False))
+        exc = list(cfg.get("excludedProjects") or [])
+        if excluded and cid and cid not in exc:
+            exc.append(cid)
+        elif not excluded and cid in exc:
+            exc.remove(cid)
+        cfg["excludedProjects"] = sorted(set(exc))
+        save_sync_config(paths, cfg)
+        return _build_state(paths)
+
+    if action == "sync_now":
+        transport = cfg.get("transport", "gdrive-cli")
+        drive_folder = (cfg.get("driveFolderPath") or "").strip()
+        if transport == "drive-folder" and drive_folder:
+            root_dst = Path(drive_folder).expanduser() / (cfg.get("driveRootName") or "AntigravitySync")
+            pull_res = None
+            if (root_dst / "sync-meta.json").exists():
+                pull_res = apply_pull(paths, cfg, dry_run=False, auto_install_deps=True)
+            cfg = load_sync_config(paths)
+            push_res = prepare_push(paths, cfg)
+            state = _build_state(paths)
+            state["actionResult"] = {
+                "ok": True,
+                "mode": "drive-folder",
+                "pull": pull_res,
+                "push": push_res,
+            }
+            return state
+        return {
+            "ok": True,
+            "mode": "gdrive-cli",
+            "requiresAgent": True,
+            "prompt": "请使用 agy-sync 技能立即与 Google Drive 执行一次完整双向同步（先拉取并应用更新、自动安装缺失依赖，再推送本机最新变更）。",
+        }
+
+    if action == "deps_check":
+        return {"ok": True, "dependencies": check_dependencies(paths)}
+
+    if action == "deps_install":
+        res = install_dependencies(paths, dry_run=bool(args.get("dryRun", False)))
+        state = _build_state(paths)
+        state["actionResult"] = res
+        return state
+
+    if action == "rollback":
+        res = rollback_snapshot(paths, str(args.get("snapshotId") or ""))
+        state = _build_state(paths)
+        state["actionResult"] = res
+        return state
+
+    return {"ok": False, "error": f"Unknown bridge action: {action}"}
+
+
+def main() -> int:
+    action = sys.argv[1] if len(sys.argv) > 1 else "state"
+    raw = sys.stdin.read().strip()
+    args: dict[str, Any] = json.loads(raw) if raw else {}
+    res = dispatch(action, args)
+    sys.stdout.write(json.dumps(res, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

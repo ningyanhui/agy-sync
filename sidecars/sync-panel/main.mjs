@@ -1,0 +1,114 @@
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+let SidecarApp;
+let Response;
+try {
+  ({ SidecarApp, Response } = await import('sidecar_sdk'));
+} catch {
+  const sdkPath = path.join(os.homedir(), '.gemini', 'config', 'node_modules', 'sidecar_sdk', 'index.mjs');
+  ({ SidecarApp, Response } = await import(pathToFileURL(sdkPath).href));
+}
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const PLUGIN_ROOT = path.resolve(__dirname, '..', '..');
+const RUN_PYTHON = path.join(PLUGIN_ROOT, 'scripts', 'run-python.mjs');
+const BRIDGE_SCRIPT = path.join(PLUGIN_ROOT, 'scripts', 'panel_bridge.py');
+
+const indexHtmlPath = path.join(__dirname, 'index.html');
+const stylesCssPath = path.join(__dirname, 'styles.css');
+const appJsPath = path.join(__dirname, 'app.js');
+const logoPath = path.join(PLUGIN_ROOT, 'assets', 'logo.svg');
+
+function callBridge(action, payload = {}) {
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, [RUN_PYTHON, BRIDGE_SCRIPT, action], {
+      cwd: PLUGIN_ROOT,
+      windowsHide: true,
+      env: { ...process.env, PLUGIN_ROOT },
+    });
+
+    let stdout = '';
+    let stderr = '';
+    const timer = setTimeout(() => {
+      try { child.kill(); } catch {}
+      resolve({ ok: false, error: `Bridge action '${action}' timed out.` });
+    }, 30000);
+
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (d) => { stdout += d; });
+    child.stderr.on('data', (d) => { stderr += d; });
+
+    child.on('error', (err) => {
+      clearTimeout(timer);
+      resolve({ ok: false, error: err.message });
+    });
+
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      const trimmed = stdout.trim();
+      if (trimmed) {
+        try {
+          resolve(JSON.parse(trimmed));
+          return;
+        } catch {}
+      }
+      resolve({
+        ok: false,
+        error: stderr.trim() || `Bridge exited with code ${code}`,
+      });
+    });
+
+    try {
+      child.stdin.write(JSON.stringify(payload || {}));
+      child.stdin.end();
+    } catch {}
+  });
+}
+
+const app = new SidecarApp();
+
+app.page('/', () => fs.readFileSync(indexHtmlPath, 'utf-8'));
+
+app.api('/styles.css', () => new Response(fs.readFileSync(stylesCssPath, 'utf-8'), {
+  status: 200,
+  headers: { 'Content-Type': 'text/css; charset=utf-8', 'Cache-Control': 'no-store' },
+}), 'GET');
+
+app.api('/app.js', () => new Response(fs.readFileSync(appJsPath, 'utf-8'), {
+  status: 200,
+  headers: { 'Content-Type': 'application/javascript; charset=utf-8', 'Cache-Control': 'no-store' },
+}), 'GET');
+
+app.api('/logo.svg', () => new Response(
+  fs.existsSync(logoPath) ? fs.readFileSync(logoPath, 'utf-8') : '',
+  { status: 200, headers: { 'Content-Type': 'image/svg+xml; charset=utf-8' } }
+), 'GET');
+
+for (const [route, action] of [
+  ['/api/state', 'state'],
+  ['/api/configure', 'configure'],
+  ['/api/toggle-item', 'toggle_item'],
+  ['/api/toggle-items-batch', 'toggle_items_batch'],
+  ['/api/resolve-item', 'resolve_item'],
+  ['/api/bind-project', 'bind_project'],
+  ['/api/unbind-project', 'unbind_project'],
+  ['/api/toggle-project', 'toggle_project'],
+  ['/api/add-project-root', 'add_project_root'],
+  ['/api/remove-project-root', 'remove_project_root'],
+  ['/api/sync-now', 'sync_now'],
+  ['/api/deps-check', 'deps_check'],
+  ['/api/deps-install', 'deps_install'],
+  ['/api/rollback', 'rollback'],
+]) {
+  app.api(route, async (data = {}) => await callBridge(action, data), 'POST');
+  if (route === '/api/state' || route === '/api/deps-check') {
+    app.api(route, async (data = {}) => await callBridge(action, data), 'GET');
+  }
+}
+
+app.run();

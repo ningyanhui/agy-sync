@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    strategy:
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Run Python unit & integration tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Check Node.js syntax
+        run: |
+          node --check scripts/run-python.mjs
+          node --check sidecars/sync-panel/main.mjs
+          node --check sidecars/sync-panel/app.js
+
+      - name: Validate JSON manifests and shell LF line endings
+        shell: python
+        run: |
+          import json, pathlib
+          for p in ["plugin.json", "mcp_config.json", "hooks.json", "sidecars/sync-panel/sidecar.json"]:
+              json.loads(pathlib.Path(p).read_text(encoding="utf-8"))
+          for sh in ["install.sh", "uninstall.sh"]:
+              raw = pathlib.Path(sh).read_bytes()
+              assert b"\r" not in raw, f"{sh} contains CRLF line endings!"
+          print("All manifests and LF line endings verified.")
