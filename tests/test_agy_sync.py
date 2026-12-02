@@ -1143,6 +1143,61 @@ class TestAgySync(unittest.TestCase):
             with tarfile.open(mem_only_paths.staging_push_dir / "memories-bundle.tar.gz", "r:gz") as tf:
                 self.assertIn("files/mempalace/notes.txt", tf.getnames())
 
+    def test_projects_view_deduplicates_manual_binding_and_git_subrepo(self) -> None:
+        from agy_sync.project_matcher import build_projects_view
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            paths = SyncPaths.discover(home_dir=root / "home")
+            code_root = root / "CodeProject"
+            repo_dir = code_root / "hui-bagua-oracle"
+            repo_dir.mkdir(parents=True)
+            subprocess.run(["git", "init"], cwd=str(repo_dir), check=True, capture_output=True)
+            subprocess.run(
+                ["git", "remote", "add", "origin", "https://github.com/ningyanhui/hui-bagua-oracle.git"],
+                cwd=str(repo_dir),
+                check=True,
+                capture_output=True,
+            )
+
+            cfg = load_sync_config(paths)
+            cfg.update({
+                "deviceId": "anan-win",
+                "projectBindings": {"hui-bagua": str(repo_dir)},
+                "knownProjectRoots": [str(code_root)],
+            })
+            save_sync_config(paths, cfg)
+
+            remote_meta = {
+                "devices": {
+                    "cqtxningyh-cc": {
+                        "deviceName": "cqtxningyh-cc",
+                        "projects": ["hui-bagua", "git:github.com/ningyanhui/hui-bagua-oracle"],
+                        "projectDetails": {
+                            "hui-bagua": {
+                                "canonicalId": "hui-bagua",
+                                "repoName": "ningyanhui/hui-bagua-oracle",
+                                "gitRemote": "https://github.com/ningyanhui/hui-bagua-oracle.git",
+                                "matchMethod": "manual_binding",
+                            },
+                            "git:github.com/ningyanhui/hui-bagua-oracle": {
+                                "canonicalId": "git:github.com/ningyanhui/hui-bagua-oracle",
+                                "repoName": "ningyanhui/hui-bagua-oracle",
+                                "gitRemote": "https://github.com/ningyanhui/hui-bagua-oracle.git",
+                                "matchMethod": "git_remote_subrepo",
+                            },
+                        },
+                    }
+                }
+            }
+
+            view = build_projects_view(paths, cfg, remote_meta=remote_meta)
+            self.assertEqual(len(view["gitProjects"]), 1)
+            self.assertEqual(view["gitProjects"][0]["canonicalId"], "hui-bagua")
+            self.assertEqual(view["gitProjects"][0]["syncStatus"], "shared")
+            self.assertEqual(view["counts"]["gitTotal"], 1)
+            self.assertEqual(view["counts"]["gitShared"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -143,6 +143,17 @@ def _scan_subrepos(
     except Exception:
         return
 
+    existing_paths = {
+        normalize_compare_path(str(v.get("localPath") or ""))
+        for v in discovered.values()
+        if v.get("localPath")
+    }
+    existing_remotes = {
+        normalize_git_remote(str(v.get("gitRemote") or ""))
+        for v in discovered.values()
+        if v.get("gitRemote")
+    }
+
     checked = 0
     for child in entries:
         if checked >= max_subdirs:
@@ -158,18 +169,22 @@ def _scan_subrepos(
         cid = normalize_git_remote(remote)
         if not cid:
             continue
-        if cid not in discovered:
-            discovered[cid] = {
-                "canonicalId": cid,
-                "repoName": _friendly_repo_name(cid, child, remote),
-                "localPath": str(child),
-                "parentWorkspace": str(parent_dir),
-                "workspaceUri": path_to_file_uri(child, os_name),
-                "matchMethod": "git_remote_subrepo",
-                "gitRemote": remote,
-                "requiresBinding": False,
-                "conversationCount": 0,
-            }
+        norm_child = normalize_compare_path(str(child))
+        if cid in discovered or cid in existing_remotes or norm_child in existing_paths:
+            continue
+        discovered[cid] = {
+            "canonicalId": cid,
+            "repoName": _friendly_repo_name(cid, child, remote),
+            "localPath": str(child),
+            "parentWorkspace": str(parent_dir),
+            "workspaceUri": path_to_file_uri(child, os_name),
+            "matchMethod": "git_remote_subrepo",
+            "gitRemote": remote,
+            "requiresBinding": False,
+            "conversationCount": 0,
+        }
+        existing_remotes.add(cid)
+        existing_paths.add(norm_child)
 
 
 def discover_local_projects(paths: SyncPaths, sync_config: dict[str, Any]) -> dict[str, dict[str, Any]]:
@@ -376,14 +391,48 @@ def build_projects_view(
                 "devices": (rem or {}).get("devices", []),
             })
 
-    git_shared = sum(1 for g in git_projects if g["syncStatus"] == "shared")
-    excluded_count = sum(1 for g in git_projects + non_git_projects if g["excluded"])
+    # Deduplicate git_projects sharing the same normalized Git Remote URL
+    status_rank = {"shared": 3, "local_only": 2, "remote_only": 1}
+
+    def _git_proj_rank(item: dict[str, Any]) -> tuple[int, int, int]:
+        return (
+            status_rank.get(str(item.get("syncStatus") or ""), 0),
+            int(item.get("conversationCount") or 0),
+            1 if item.get("matchMethod") == "manual_binding" else 0,
+        )
+
+    deduped_git_projects: list[dict[str, Any]] = []
+    by_norm_remote: dict[str, int] = {}
+    for gp in git_projects:
+        norm_rem = normalize_git_remote(str(gp.get("gitRemote") or ""))
+        if not norm_rem:
+            deduped_git_projects.append(gp)
+            continue
+        if norm_rem not in by_norm_remote:
+            by_norm_remote[norm_rem] = len(deduped_git_projects)
+            deduped_git_projects.append(gp)
+            continue
+        idx = by_norm_remote[norm_rem]
+        cur = deduped_git_projects[idx]
+        winner, loser = (gp, cur) if _git_proj_rank(gp) > _git_proj_rank(cur) else (cur, gp)
+        merged = dict(winner)
+        merged_devs = list(merged.get("devices") or [])
+        for dev in loser.get("devices") or []:
+            if dev not in merged_devs:
+                merged_devs.append(dev)
+        merged["devices"] = merged_devs
+        if not merged.get("localPath") and loser.get("localPath"):
+            merged["localPath"] = loser["localPath"]
+        deduped_git_projects[idx] = merged
+
+    git_shared = sum(1 for g in deduped_git_projects if g["syncStatus"] == "shared")
+    excluded_count = sum(1 for g in deduped_git_projects + non_git_projects if g["excluded"])
     return {
-        "gitProjects": git_projects,
+        "gitProjects": deduped_git_projects,
         "nonGitProjects": non_git_projects,
         "knownProjectRoots": list(sync_config.get("knownProjectRoots") or []),
         "counts": {
-            "gitTotal": len(git_projects),
+            "gitTotal": len(deduped_git_projects),
             "gitShared": git_shared,
             "nonGitTotal": len(non_git_projects),
             "excludedCount": excluded_count,
