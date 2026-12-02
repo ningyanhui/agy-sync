@@ -423,6 +423,11 @@ def install_dependencies(
     os_name = audit["os"]
     runtimes = audit["runtimes"]
 
+    no_window: dict[str, Any] = (
+        {"creationflags": subprocess.CREATE_NO_WINDOW}
+        if hasattr(subprocess, "CREATE_NO_WINDOW")
+        else {}
+    )
     rewritten = _rewrite_foreign_plugin_configs(paths, os_name, runtimes, dry_run=dry_run)
     actions: list[dict[str, Any]] = []
 
@@ -436,7 +441,7 @@ def install_dependencies(
             if dry_run:
                 actions.append({"target": dep["name"], "status": "would_run", "command": " ".join(cmd), "cwd": str(pkg_dir)})
             else:
-                res = subprocess.run(cmd, cwd=str(pkg_dir), capture_output=True, text=True, timeout=180, check=False)
+                res = subprocess.run(cmd, cwd=str(pkg_dir), capture_output=True, text=True, timeout=180, check=False, **no_window)
                 actions.append({
                     "target": dep["name"],
                     "status": "installed" if res.returncode == 0 else "failed",
@@ -454,12 +459,12 @@ def install_dependencies(
             if dry_run:
                 actions.append({"target": dep["name"], "status": "would_create_venv", "cwd": str(pkg_dir)})
             else:
-                subprocess.run([py, "-m", "venv", str(venv_dir)], capture_output=True, timeout=60, check=False)
+                subprocess.run([py, "-m", "venv", str(venv_dir)], capture_output=True, timeout=60, check=False, **no_window)
                 if (pkg_dir / "requirements.txt").exists():
                     cmd = [str(pip_bin), "install", "-r", "requirements.txt"]
                 else:
                     cmd = [str(pip_bin), "install", "."]
-                res = subprocess.run(cmd, cwd=str(pkg_dir), capture_output=True, text=True, timeout=180, check=False)
+                res = subprocess.run(cmd, cwd=str(pkg_dir), capture_output=True, text=True, timeout=180, check=False, **no_window)
                 actions.append({
                     "target": dep["name"],
                     "status": "installed" if res.returncode == 0 else "failed",
@@ -484,7 +489,7 @@ def install_dependencies(
         if dry_run:
             actions.append({"target": pkg_name, "status": "would_run", "command": " ".join(cmd)})
         else:
-            res = subprocess.run(cmd, capture_output=True, text=True, timeout=180, check=False)
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=180, check=False, **no_window)
             actions.append({
                 "target": pkg_name,
                 "status": "installed" if res.returncode == 0 else "failed",
@@ -507,7 +512,7 @@ def install_dependencies(
                 if dry_run:
                     actions.append({"target": pkg["name"], "status": "would_run_script", "command": " ".join(cmd)})
                 else:
-                    res = subprocess.run(cmd, cwd=str(pkg_dir), capture_output=True, text=True, timeout=180, check=False)
+                    res = subprocess.run(cmd, cwd=str(pkg_dir), capture_output=True, text=True, timeout=180, check=False, **no_window)
                     actions.append({
                         "target": pkg["name"],
                         "status": "installed" if res.returncode == 0 else "failed",

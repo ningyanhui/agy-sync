@@ -34,6 +34,13 @@ def normalize_git_remote(url: str) -> str:
     return f"git:{host}/{path}"
 
 
+_NO_WINDOW_KWARGS: dict[str, Any] = (
+    {"creationflags": subprocess.CREATE_NO_WINDOW}
+    if hasattr(subprocess, "CREATE_NO_WINDOW")
+    else {}
+)
+
+
 def get_git_remote_origin(local_path: Path) -> str:
     """Return raw git remote origin URL if local_path is a git repo, else empty string."""
     if not local_path.exists() or not local_path.is_dir():
@@ -45,6 +52,7 @@ def get_git_remote_origin(local_path: Path) -> str:
             text=True,
             timeout=3,
             check=False,
+            **_NO_WINDOW_KWARGS,
         )
         if res.returncode == 0:
             return res.stdout.strip()

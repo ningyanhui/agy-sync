@@ -15,6 +15,13 @@ from .paths import SyncPaths
 from .progress import update_progress
 
 
+_NO_WINDOW_KWARGS: dict[str, Any] = (
+    {"creationflags": subprocess.CREATE_NO_WINDOW}
+    if hasattr(subprocess, "CREATE_NO_WINDOW")
+    else {}
+)
+
+
 def git_mirror_dir(paths: SyncPaths) -> Path:
     return paths.plugin_data_dir / "git-sync-repo"
 
@@ -30,6 +37,7 @@ def _run_git(args: list[str], cwd: Path, timeout: int = 90) -> subprocess.Comple
         timeout=timeout,
         env=env,
         check=False,
+        **_NO_WINDOW_KWARGS,
     )
 
 
@@ -50,7 +58,8 @@ def ensure_git_mirror(paths: SyncPaths, repo_url: str, branch: str = "main") -> 
 
     fetch_res = _run_git(["fetch", "origin", branch], mirror, timeout=90)
     if fetch_res.returncode == 0:
-        co = _run_git(["checkout", "-B", branch, f"origin/{branch}"], mirror)
+        _run_git(["clean", "-fd"], mirror)
+        co = _run_git(["checkout", "-f", "-B", branch, f"origin/{branch}"], mirror)
         if co.returncode != 0:
             raise RuntimeError(f"git checkout failed: {co.stderr.strip()}")
         _run_git(["clean", "-fd"], mirror)
@@ -60,7 +69,8 @@ def ensure_git_mirror(paths: SyncPaths, repo_url: str, branch: str = "main") -> 
         if ls_res.returncode != 0:
             err = ls_res.stderr.strip() or fetch_res.stderr.strip() or "Unable to reach Git repository."
             raise RuntimeError(f"Git remote error: {err}")
-        _run_git(["checkout", "-B", branch], mirror)
+        _run_git(["checkout", "-f", "-B", branch], mirror)
+        _run_git(["clean", "-fd"], mirror)
     return mirror
 
 
@@ -174,7 +184,7 @@ def create_private_github_repo(paths: SyncPaths, repo_name: str = "agy-sync-data
     if not shutil.which("gh"):
         return {"ok": False, "error": "GitHub CLI (`gh`) is not installed. Please create a private repo manually and paste its URL."}
 
-    user_res = subprocess.run(["gh", "api", "user", "--jq", ".login"], capture_output=True, text=True, timeout=15, check=False)
+    user_res = subprocess.run(["gh", "api", "user", "--jq", ".login"], capture_output=True, text=True, timeout=15, check=False, **_NO_WINDOW_KWARGS)
     if user_res.returncode != 0 or not user_res.stdout.strip():
         return {"ok": False, "error": "GitHub CLI (`gh`) is not signed in. Run `gh auth login` or paste your private repo URL manually."}
 
@@ -188,6 +198,7 @@ def create_private_github_repo(paths: SyncPaths, repo_name: str = "agy-sync-data
         text=True,
         timeout=15,
         check=False,
+        **_NO_WINDOW_KWARGS,
     )
     created = False
     if view_res.returncode == 0 and view_res.stdout.strip():
@@ -202,6 +213,7 @@ def create_private_github_repo(paths: SyncPaths, repo_name: str = "agy-sync-data
             text=True,
             timeout=25,
             check=False,
+            **_NO_WINDOW_KWARGS,
         )
         if cr_res.returncode != 0:
             return {"ok": False, "error": cr_res.stderr.strip() or cr_res.stdout.strip() or "Failed to create private GitHub repo."}

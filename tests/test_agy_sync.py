@@ -514,8 +514,11 @@ class TestAgySync(unittest.TestCase):
             self.assertFalse(res.get("triggered", False))
 
     def test_progress_tracking_and_single_flight_lock(self) -> None:
-        from agy_sync.progress import clear_progress, read_progress, update_progress
+        from agy_sync.progress import _pid_is_alive, clear_progress, read_progress, update_progress
         import panel_bridge
+
+        self.assertTrue(_pid_is_alive(os.getpid()))
+        self.assertFalse(_pid_is_alive(99999999))
 
         with tempfile.TemporaryDirectory() as td:
             paths = SyncPaths.discover(home_dir=Path(td) / "home")
@@ -901,9 +904,18 @@ class TestAgySync(unittest.TestCase):
             (mac_paths.config_dir / "rules" / "git-sync.md").write_text("git sync rule v2", encoding="utf-8")
             res3 = run_git_repo_sync(mac_paths, load_sync_config(mac_paths))
             self.assertTrue(res3["ok"])
+
+            # Simulate interrupted prior sync leaving dirty tracked & untracked files in Windows git mirror
+            from agy_sync.git_transport import git_mirror_dir
+
+            win_mirror = git_mirror_dir(win_paths)
+            (win_mirror / "AntigravitySync" / "sync-meta.json").write_text("corrupted-partial-write", encoding="utf-8")
+            (win_mirror / "AntigravitySync" / "stray-temp.txt").write_text("leftover", encoding="utf-8")
+
             res4 = run_git_repo_sync(win_paths, load_sync_config(win_paths))
             self.assertTrue(res4["ok"])
             self.assertEqual((win_paths.config_dir / "rules" / "git-sync.md").read_text(encoding="utf-8"), "git sync rule v2")
+            self.assertFalse((win_mirror / "AntigravitySync" / "stray-temp.txt").exists())
 
 
 if __name__ == "__main__":
