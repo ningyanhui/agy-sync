@@ -1198,6 +1198,114 @@ class TestAgySync(unittest.TestCase):
             self.assertEqual(view["counts"]["gitTotal"], 1)
             self.assertEqual(view["counts"]["gitShared"], 1)
 
+    def test_import_conversation_rewrites_protobuf_raw_summary_and_trajectory_metadata_uris(self) -> None:
+        import sqlite3
+        import tarfile
+        from agy_sync.conv_sync import _encode_varint, import_conversation_archive
+
+        def _pb_bytes(field: int, payload: bytes) -> bytes:
+            return _encode_varint((field << 3) | 2) + _encode_varint(len(payload)) + payload
+
+        def _pb_str(field: int, text: str) -> bytes:
+            return _pb_bytes(field, text.encode("utf-8"))
+
+        old_colon_uri = "file:///d:/%E4%B8%AA%E4%BA%BA/%E4%B8%AA%E4%BA%BA%E9%A1%B9%E7%9B%AE"
+        old_encoded_uri = "file:///d%3A/%E4%B8%AA%E4%BA%BA/%E4%B8%AA%E4%BA%BA%E9%A1%B9%E7%9B%AE"
+        traj_meta_pb = _pb_bytes(1, _pb_str(1, old_colon_uri)) + _pb_str(7, old_encoded_uri)
+        raw_summary_pb = _pb_str(1, "Test Title") + _pb_bytes(9, _pb_str(1, old_colon_uri)) + _pb_bytes(17, traj_meta_pb)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            paths = SyncPaths.discover(home_dir=root / "home")
+            target_dir = root / "CodeProject" / "hui-bagua-oracle"
+            target_dir.mkdir(parents=True)
+
+            cid = "fe9c3e6c-8faf-4eb3-a287-f3f1a9abc31e"
+            arc_path = root / f"{cid}.tar.gz"
+
+            # Build source conversation.db with trajectory_metadata_blob
+            src_conv_db = root / "src_conv.db"
+            c_db = sqlite3.connect(str(src_conv_db))
+            c_db.execute("CREATE TABLE trajectory_metadata_blob (id TEXT PRIMARY KEY, data BLOB)")
+            c_db.execute("INSERT INTO trajectory_metadata_blob VALUES ('main', ?)", (traj_meta_pb,))
+            c_db.commit()
+            c_db.close()
+
+            # Initialize destination conversation_summaries.db
+            paths.conversation_summaries_db.parent.mkdir(parents=True, exist_ok=True)
+            s_db = sqlite3.connect(str(paths.conversation_summaries_db))
+            s_db.execute(
+                """CREATE TABLE conversation_summaries (
+                    conversation_id TEXT PRIMARY KEY,
+                    title TEXT,
+                    project_id TEXT,
+                    workspace_uris TEXT,
+                    step_count INTEGER,
+                    last_modified_time TEXT,
+                    parent_conversation_id TEXT,
+                    raw_summary BLOB
+                )"""
+            )
+            s_db.commit()
+            s_db.close()
+
+            meta_obj = {
+                "conversationId": cid,
+                "canonicalProjectId": "hui-bagua",
+                "fingerprint": "fp1",
+                "row": {
+                    "conversation_id": cid,
+                    "title": "Test Title",
+                    "project_id": "proj-uuid",
+                    "workspace_uris": json.dumps([old_encoded_uri]),
+                    "step_count": 10,
+                    "last_modified_time": "2026-12-02T15:26:10Z",
+                    "parent_conversation_id": "",
+                    "raw_summary_hex": raw_summary_pb.hex(),
+                },
+            }
+            meta_bytes = json.dumps(meta_obj).encode("utf-8")
+            with tarfile.open(arc_path, "w:gz") as tar:
+                import io
+
+                ti = tarfile.TarInfo("conv-meta.json")
+                ti.size = len(meta_bytes)
+                tar.addfile(ti, io.BytesIO(meta_bytes))
+                tar.add(src_conv_db, arcname="conversation.db")
+
+            cfg = load_sync_config(paths)
+            cfg.update({"os": "windows", "projectBindings": {"hui-bagua": str(target_dir)}})
+            local_projects = {"hui-bagua": {"canonicalId": "hui-bagua", "localPath": str(target_dir)}}
+
+            res1 = import_conversation_archive(paths, cfg, arc_path, local_projects)
+            self.assertEqual(res1["action"], "imported")
+
+            s_conn = sqlite3.connect(str(paths.conversation_summaries_db))
+            row = s_conn.execute(
+                "SELECT workspace_uris, raw_summary FROM conversation_summaries WHERE conversation_id = ?",
+                (cid,),
+            ).fetchone()
+            self.assertIn("hui-bagua-oracle", row[0])
+            self.assertNotIn(b"%E4%B8%AA%E4%BA%BA", row[1])
+            self.assertIn(b"hui-bagua-oracle", row[1])
+
+            c_conn = sqlite3.connect(str(paths.conversations_dir / f"{cid}.db"))
+            blob = c_conn.execute("SELECT data FROM trajectory_metadata_blob WHERE id = 'main'").fetchone()[0]
+            c_conn.close()
+            self.assertNotIn(b"%E4%B8%AA%E4%BA%BA", blob)
+            self.assertIn(b"hui-bagua-oracle", blob)
+
+            # Simulate Antigravity reverting workspace_uris -> re-import must repair instead of returning unchanged
+            s_conn.execute(
+                "UPDATE conversation_summaries SET workspace_uris = ? WHERE conversation_id = ?",
+                (json.dumps([old_encoded_uri]), cid),
+            )
+            s_conn.commit()
+            s_conn.close()
+
+            res2 = import_conversation_archive(paths, cfg, arc_path, local_projects)
+            self.assertEqual(res2["action"], "imported")
+
 
 if __name__ == "__main__":
     unittest.main()

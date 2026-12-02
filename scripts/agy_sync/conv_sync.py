@@ -13,7 +13,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from .paths import SyncPaths, file_uri_to_path, is_safe_tar_member, path_to_file_uri, safe_join
+from .paths import SyncPaths, file_uri_to_path, is_safe_tar_member, normalize_compare_path, path_to_file_uri, safe_join
 from .project_matcher import inspect_local_project
 from .secrets_filter import is_excluded
 
@@ -28,6 +28,147 @@ def _parse_ws_uris(raw: str) -> list[str]:
     except Exception:
         pass
     return [raw]
+
+
+def _read_varint(buf: bytes, pos: int) -> tuple[int, int] | None:
+    val = 0
+    shift = 0
+    n = len(buf)
+    while pos < n:
+        b = buf[pos]
+        pos += 1
+        val |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            return val, pos
+        shift += 7
+        if shift > 63:
+            return None
+    return None
+
+
+def _encode_varint(val: int) -> bytes:
+    out = bytearray()
+    while True:
+        b = val & 0x7F
+        val >>= 7
+        if val:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            return bytes(out)
+
+
+def _rewrite_protobuf_uris(
+    buf: bytes,
+    old_norm_paths: set[str],
+    target_encoded: str,
+    target_colon: str,
+) -> bytes:
+    """Safely rewrite matching file:// workspace URIs inside protobuf wire-format blobs."""
+    if not buf or not old_norm_paths:
+        return buf
+    pos = 0
+    n = len(buf)
+    out = bytearray()
+    changed = False
+
+    while pos < n:
+        key_res = _read_varint(buf, pos)
+        if key_res is None:
+            return buf
+        key, next_pos = key_res
+        field_num = key >> 3
+        wt = key & 7
+        if field_num <= 0 or wt not in (0, 1, 2, 5):
+            return buf
+        tag_bytes = buf[pos:next_pos]
+        pos = next_pos
+
+        if wt == 0:
+            v_res = _read_varint(buf, pos)
+            if v_res is None:
+                return buf
+            out.extend(tag_bytes)
+            out.extend(buf[pos:v_res[1]])
+            pos = v_res[1]
+        elif wt == 1:
+            if pos + 8 > n:
+                return buf
+            out.extend(tag_bytes)
+            out.extend(buf[pos:pos + 8])
+            pos += 8
+        elif wt == 5:
+            if pos + 4 > n:
+                return buf
+            out.extend(tag_bytes)
+            out.extend(buf[pos:pos + 4])
+            pos += 4
+        elif wt == 2:
+            l_res = _read_varint(buf, pos)
+            if l_res is None:
+                return buf
+            length, data_pos = l_res
+            if length < 0 or data_pos + length > n:
+                return buf
+            chunk = buf[data_pos:data_pos + length]
+            pos = data_pos + length
+
+            new_chunk = chunk
+            try:
+                txt = chunk.decode("utf-8")
+            except UnicodeDecodeError:
+                txt = ""
+
+            if txt.startswith("file://"):
+                decoded_path = file_uri_to_path(txt)
+                if decoded_path and normalize_compare_path(decoded_path) in old_norm_paths:
+                    base_target = target_encoded if ("%3A" in txt or "%3a" in txt) else target_colon
+                    if txt.endswith("/") and not base_target.endswith("/"):
+                        base_target += "/"
+                    new_chunk = base_target.encode("utf-8")
+            elif len(chunk) >= 2:
+                nested = _rewrite_protobuf_uris(chunk, old_norm_paths, target_encoded, target_colon)
+                if nested != chunk:
+                    new_chunk = nested
+
+            if new_chunk != chunk:
+                changed = True
+            out.extend(tag_bytes)
+            out.extend(_encode_varint(len(new_chunk)))
+            out.extend(new_chunk)
+
+    return bytes(out) if changed else buf
+
+
+def _rewrite_conv_db_metadata_uris(
+    db_path: Path,
+    old_norm_paths: set[str],
+    target_encoded: str,
+    target_colon: str,
+) -> bool:
+    if not old_norm_paths or not db_path.exists():
+        return False
+    conn = sqlite3.connect(str(db_path), timeout=10.0)
+    updated = False
+    try:
+        has_tbl = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='trajectory_metadata_blob'"
+        ).fetchone()
+        if not has_tbl:
+            return False
+        for row_id, data in conn.execute("SELECT id, data FROM trajectory_metadata_blob").fetchall():
+            if not isinstance(data, (bytes, bytearray)) or not data:
+                continue
+            raw_bytes = bytes(data)
+            rewritten = _rewrite_protobuf_uris(raw_bytes, old_norm_paths, target_encoded, target_colon)
+            if rewritten != raw_bytes:
+                conn.execute("UPDATE trajectory_metadata_blob SET data = ? WHERE id = ?", (rewritten, row_id))
+                updated = True
+        if updated:
+            conn.commit()
+        return updated
+    finally:
+        conn.close()
 
 
 def _backup_sqlite_file(src: Path, dst: Path) -> None:
@@ -274,6 +415,7 @@ def import_conversation_archive(
             if not (sync_config.get("modules") or {}).get("globalConversations", True):
                 return {"conversationId": cid, "action": "skipped_global_disabled", "canonicalProjectId": canon_pid}
             target_ws_uris = ""
+            local_proj_path = ""
         else:
             if not (sync_config.get("modules") or {}).get("conversations", True):
                 return {"conversationId": cid, "action": "skipped_project_convs_disabled", "canonicalProjectId": canon_pid}
@@ -286,20 +428,24 @@ def import_conversation_archive(
             target_ws_uris = json.dumps([path_to_file_uri(local_proj_path, sync_config.get("os"))])
 
         # Check existing local conversation state
+        existing_ws_uris = ""
         if paths.conversation_summaries_db.exists():
             conn = sqlite3.connect(f"file:{paths.conversation_summaries_db}?mode=ro", uri=True)
             try:
                 existing = conn.execute(
-                    "SELECT step_count, last_modified_time FROM conversation_summaries WHERE conversation_id = ?",
+                    "SELECT step_count, last_modified_time, workspace_uris FROM conversation_summaries WHERE conversation_id = ?",
                     (cid,),
                 ).fetchone()
             finally:
                 conn.close()
             if existing:
-                local_steps, local_mtime = int(existing[0] or 0), str(existing[1] or "")
-                if local_steps == remote_steps and local_mtime >= remote_mtime:
+                local_steps = int(existing[0] or 0)
+                local_mtime = str(existing[1] or "")
+                existing_ws_uris = str(existing[2] or "")
+                ws_matches = canon_pid == "_global" or existing_ws_uris == target_ws_uris
+                if local_steps == remote_steps and local_mtime >= remote_mtime and ws_matches:
                     return {"conversationId": cid, "action": "unchanged", "canonicalProjectId": canon_pid}
-                if local_steps > remote_steps and local_mtime > remote_mtime:
+                if local_steps > remote_steps and local_mtime > remote_mtime and ws_matches:
                     return {
                         "conversationId": cid,
                         "action": "skipped_local_newer",
@@ -317,6 +463,20 @@ def import_conversation_archive(
                 "stepCount": remote_steps,
             }
 
+        old_norm_paths: set[str] = set()
+        target_encoded = ""
+        target_colon = ""
+        if canon_pid != "_global" and local_proj_path:
+            target_encoded = path_to_file_uri(local_proj_path, sync_config.get("os"))
+            target_colon = target_encoded.replace("%3A", ":", 1).replace("%3a", ":", 1)
+            target_norm = normalize_compare_path(local_proj_path)
+            for uri in _parse_ws_uris(str(row.get("workspace_uris") or "")) + _parse_ws_uris(existing_ws_uris):
+                dec = file_uri_to_path(uri)
+                if dec:
+                    norm_dec = normalize_compare_path(dec)
+                    if norm_dec and norm_dec != target_norm:
+                        old_norm_paths.add(norm_dec)
+
         # Apply files atomically (gracefully skip if conversation DB is actively locked on Windows)
         paths.conversations_dir.mkdir(parents=True, exist_ok=True)
         conv_dst = paths.conversations_dir / f"{cid}.db"
@@ -324,6 +484,8 @@ def import_conversation_archive(
         tmp_db = conv_dst.with_name(f"{cid}.db.agy-sync.tmp")
         with tar.extractfile(conv_member) as src_f, open(tmp_db, "wb") as dst_f:
             shutil.copyfileobj(src_f, dst_f)
+        if old_norm_paths:
+            _rewrite_conv_db_metadata_uris(tmp_db, old_norm_paths, target_encoded, target_colon)
         try:
             os.replace(tmp_db, conv_dst)
         except OSError:
@@ -355,7 +517,18 @@ def import_conversation_archive(
                 with tar.extractfile(member) as src_f, open(dst, "wb") as dst_f:
                     shutil.copyfileobj(src_f, dst_f)
 
-        _upsert_summary_row(paths.conversation_summaries_db, row, target_ws_uris)
+        row_to_store = dict(row)
+        raw_hex = str(row_to_store.get("raw_summary_hex") or "")
+        if raw_hex and old_norm_paths:
+            try:
+                rewritten_raw = _rewrite_protobuf_uris(
+                    bytes.fromhex(raw_hex), old_norm_paths, target_encoded, target_colon
+                )
+                row_to_store["raw_summary_hex"] = rewritten_raw.hex()
+            except ValueError:
+                pass
+
+        _upsert_summary_row(paths.conversation_summaries_db, row_to_store, target_ws_uris)
         return {
             "conversationId": cid,
             "action": "imported",
