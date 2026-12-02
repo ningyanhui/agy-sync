@@ -34,7 +34,7 @@ from agy_sync.reconcile import (  # noqa: E402
 )
 from agy_sync.secrets_filter import is_excluded  # noqa: E402
 from agy_sync.snapshots import create_snapshot, rollback_snapshot  # noqa: E402
-from panel_bridge import dispatch as panel_dispatch  # noqa: E402
+from panel_bridge import _trigger_sync_conversation, dispatch as panel_dispatch  # noqa: E402
 from session_start_hook import evaluate_session_start  # noqa: E402
 
 
@@ -498,6 +498,53 @@ class TestAgySync(unittest.TestCase):
             pushed_meta = json.loads((drive_dir / "AntigravitySync" / "sync-meta.json").read_text(encoding="utf-8"))
             dev_key = pushed_meta["latestDeviceId"]
             self.assertNotIn("git:github.com/example-user/demo-web-app", pushed_meta["devices"][dev_key]["projects"])
+
+    def test_trigger_sync_conversation(self) -> None:
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        import threading
+
+        captured: dict[str, str] = {}
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                captured["path"] = self.path
+                captured["csrf"] = self.headers.get("x-antigravity-csrf-token", "")
+                captured["proto"] = self.headers.get("Connect-Protocol-Version", "")
+                captured["body"] = self.rfile.read(length).decode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"conversation":{"conversationId":"conv-sync-123"}}')
+
+            def log_message(self, *args: object) -> None:
+                pass
+
+        srv = HTTPServer(("127.0.0.1", 0), Handler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        old_addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS")
+        old_csrf = os.environ.get("ANTIGRAVITY_CSRF_TOKEN")
+        try:
+            os.environ["ANTIGRAVITY_LS_ADDRESS"] = f"127.0.0.1:{srv.server_port}"
+            os.environ["ANTIGRAVITY_CSRF_TOKEN"] = "test-csrf-xyz"
+            res = _trigger_sync_conversation("run sync")
+            self.assertTrue(res["triggered"])
+            self.assertEqual(res["conversationId"], "conv-sync-123")
+            self.assertEqual(captured["path"], "/product.v1.ConversationService/CreateConversation")
+            self.assertEqual(captured["csrf"], "test-csrf-xyz")
+            self.assertEqual(captured["proto"], "1")
+        finally:
+            if old_addr is None:
+                os.environ.pop("ANTIGRAVITY_LS_ADDRESS", None)
+            else:
+                os.environ["ANTIGRAVITY_LS_ADDRESS"] = old_addr
+            if old_csrf is None:
+                os.environ.pop("ANTIGRAVITY_CSRF_TOKEN", None)
+            else:
+                os.environ["ANTIGRAVITY_CSRF_TOKEN"] = old_csrf
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == "__main__":

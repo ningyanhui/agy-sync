@@ -2,6 +2,11 @@
 
 All notable changes to `agy-sync` are documented in this file.
 
+## [1.0.1] - 2026-12-02
+
+### Fixed
+- **One-Click "Sync Now" (`gdrive-cli` mode)**: Backend `panel_bridge.py` now directly triggers a dedicated `Antigravity Sync` conversation via `ConversationService/CreateConversation` so one-click sync works from both the left-sidebar Global view and the right auxiliary pane, with a green status banner and 1-click fallback copy button.
+
 ## [1.0.0] - 2026-12-02
 
 ### Added

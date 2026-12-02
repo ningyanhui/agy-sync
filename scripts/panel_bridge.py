@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -41,6 +43,43 @@ def _build_state(paths: SyncPaths) -> dict[str, Any]:
         "dependencies": deps,
         "snapshots": snapshots,
     }
+
+
+def _trigger_sync_conversation(prompt: str) -> dict[str, Any]:
+    """Start a dedicated Antigravity sync conversation via local ConversationService."""
+    addr = (os.environ.get("ANTIGRAVITY_LS_ADDRESS") or "").strip()
+    csrf = (os.environ.get("ANTIGRAVITY_CSRF_TOKEN") or "").strip()
+    if not addr or not csrf:
+        return {"triggered": False, "error": "ANTIGRAVITY_LS_ADDRESS or ANTIGRAVITY_CSRF_TOKEN not set"}
+
+    url = f"http://{addr}/product.v1.ConversationService/CreateConversation"
+    payload = json.dumps({
+        "title": "Antigravity Sync",
+        "model": "flash",
+        "tags": ["agy-sync"],
+        "prompt": [{"text": prompt}],
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=payload,
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "Connect-Protocol-Version": "1",
+            "x-antigravity-csrf-token": csrf,
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+        data = json.loads(raw) if raw.strip() else {}
+        conv = data.get("conversation") if isinstance(data, dict) else {}
+        conv_id = ""
+        if isinstance(conv, dict):
+            conv_id = str(conv.get("conversationId") or conv.get("id") or "")
+        return {"triggered": True, "conversationId": conv_id}
+    except Exception as exc:
+        return {"triggered": False, "error": str(exc)}
 
 
 def dispatch(action: str, args: dict[str, Any], paths: SyncPaths | None = None) -> dict[str, Any]:
@@ -192,11 +231,16 @@ def dispatch(action: str, args: dict[str, Any], paths: SyncPaths | None = None) 
                 "push": push_res,
             }
             return state
+        prompt = "请使用 agy-sync 技能立即与 Google Drive 执行一次完整双向同步（先拉取并应用更新、自动安装缺失依赖，再推送本机最新变更）。"
+        trig = _trigger_sync_conversation(prompt)
         return {
             "ok": True,
             "mode": "gdrive-cli",
-            "requiresAgent": True,
-            "prompt": "请使用 agy-sync 技能立即与 Google Drive 执行一次完整双向同步（先拉取并应用更新、自动安装缺失依赖，再推送本机最新变更）。",
+            "triggered": bool(trig.get("triggered")),
+            "conversationId": str(trig.get("conversationId") or ""),
+            "triggerError": str(trig.get("error") or ""),
+            "requiresAgent": not bool(trig.get("triggered")),
+            "prompt": prompt,
         }
 
     if action == "deps_check":

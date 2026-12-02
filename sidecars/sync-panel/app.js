@@ -285,7 +285,8 @@ function showToast(msg) {
 }
 
 function showBanner(html, type = 'warn') {
-  document.getElementById('bannerArea').innerHTML = `<div class="alert-card ${type === 'danger' ? 'danger' : ''}">${html}</div>`;
+  const cls = type === 'danger' ? 'danger' : (type === 'ok' ? 'ok' : '');
+  document.getElementById('bannerArea').innerHTML = `<div class="alert-card ${cls}">${html}</div>`;
 }
 
 function clearBanner() {
@@ -768,27 +769,72 @@ document.getElementById('syncNowBtn').addEventListener('click', async () => {
   btn.disabled = true;
   btn.textContent = t('syncing');
   clearBanner();
+  const zh = activeLang() === 'zh';
   try {
     const res = await api('/api/sync-now', {});
     if (res.actionResult?.mode === 'drive-folder') {
       renderState(res);
-      showToast(activeLang() === 'zh' ? '双向同步已完成' : 'Sync completed');
-    } else if (res.requiresAgent && res.prompt) {
-      let sent = false;
-      try {
-        if (window.sidecar?.conversationId) {
-          await window.sidecar.agent.sendMessage(res.prompt);
-          sent = true;
-        } else if (window.sidecar?.agent?.startConversation) {
-          await window.sidecar.agent.startConversation(res.prompt, 'Antigravity Sync');
-          sent = true;
-        }
-      } catch {}
-      if (sent) {
-        showToast(activeLang() === 'zh' ? '已在当前对话触发 Google Drive 双向同步' : 'Triggered sync in conversation');
-      } else {
-        showBanner(`<code>${escapeHtml(res.prompt)}</code>`);
+      showToast(zh ? '双向同步已完成' : 'Sync completed');
+      return;
+    }
+
+    if (res.triggered) {
+      const openBtn = res.conversationId && window.sidecar?.ui?.toggleConversation
+        ? `<button id="openSyncConvBtn" class="btn primary">${zh ? '查看同步进度' : 'View Sync Chat'}</button>`
+        : '';
+      showBanner(
+        `<div class="card-head" style="align-items:center;">
+          <div>
+            <strong>${zh ? '已自动发起 Google Drive 双向同步任务' : 'Started Google Drive sync task'}</strong>
+            <div class="row-sub">${zh ? '后台 Agent 正在执行拉取、依赖检查与推送，稍后可点右上角 ↻ 刷新状态。' : 'Agent is running pull, dependency check & push in a dedicated conversation.'}</div>
+          </div>
+          ${openBtn}
+        </div>`,
+        'ok'
+      );
+      if (openBtn) {
+        document.getElementById('openSyncConvBtn')?.addEventListener('click', () => {
+          window.sidecar.ui.toggleConversation(res.conversationId);
+        });
       }
+      showToast(zh ? '已自动发起同步任务' : 'Sync task started');
+      return;
+    }
+
+    let sent = false;
+    let lastErr = res.triggerError || '';
+    try {
+      if (window.sidecar?.agent?.startConversation) {
+        await window.sidecar.agent.startConversation(res.prompt, 'Antigravity Sync');
+        sent = true;
+      } else if (window.sidecar?.conversationId && window.sidecar?.agent?.sendMessage) {
+        await window.sidecar.agent.sendMessage(res.prompt);
+        sent = true;
+      }
+    } catch (err) {
+      lastErr = err?.message || String(err);
+    }
+
+    if (sent) {
+      showToast(zh ? '已在对话中触发 Google Drive 双向同步' : 'Triggered sync in conversation');
+    } else {
+      const diag = lastErr ? `<div class="row-sub" style="margin-top:4px;">${escapeHtml(lastErr)}</div>` : '';
+      showBanner(
+        `<div class="card-head" style="align-items:center;">
+          <div style="min-width:0;flex:1;">
+            <strong>${zh ? '当前窗口暂无法自动拉起会话，请复制指令到对话中发送：' : 'Could not auto-start sync chat here. Copy & send this prompt:'}</strong>
+            <div class="row-sub" style="margin-top:4px;"><code>${escapeHtml(res.prompt)}</code></div>
+            ${diag}
+          </div>
+          <button id="copySyncPromptBtn" class="btn primary">${zh ? '复制指令' : 'Copy Prompt'}</button>
+        </div>`
+      );
+      document.getElementById('copySyncPromptBtn')?.addEventListener('click', async () => {
+        try {
+          await navigator.clipboard.writeText(res.prompt);
+          showToast(zh ? '已复制同步指令' : 'Prompt copied');
+        } catch {}
+      });
     }
   } catch (e) {
     showToast(e.message);

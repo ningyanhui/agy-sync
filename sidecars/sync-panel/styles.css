@@ -264,6 +264,10 @@ input:focus, select:focus { outline: none; border-color: var(--sync-primary); }
   border-color: rgba(239,68,68,0.5);
   background: rgba(239,68,68,0.1);
 }
+.alert-card.ok {
+  border-color: rgba(16,185,129,0.5);
+  background: rgba(16,185,129,0.1);
+}
 
 .empty-box {
   padding: 14px;
