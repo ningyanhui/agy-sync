@@ -33,10 +33,11 @@ function callBridge(action, payload = {}) {
 
     let stdout = '';
     let stderr = '';
+    const timeoutMs = action === 'sync_now' ? 120000 : 30000;
     const timer = setTimeout(() => {
       try { child.kill(); } catch {}
       resolve({ ok: false, error: `Bridge action '${action}' timed out.` });
-    }, 30000);
+    }, timeoutMs);
 
     child.stdout.setEncoding('utf8');
     child.stderr.setEncoding('utf8');
@@ -101,6 +102,9 @@ for (const [route, action] of [
   ['/api/add-project-root', 'add_project_root'],
   ['/api/remove-project-root', 'remove_project_root'],
   ['/api/sync-now', 'sync_now'],
+  ['/api/oauth-save-client', 'oauth_save_client'],
+  ['/api/oauth-start', 'oauth_start'],
+  ['/api/oauth-logout', 'oauth_logout'],
   ['/api/deps-check', 'deps_check'],
   ['/api/deps-install', 'deps_install'],
   ['/api/rollback', 'rollback'],

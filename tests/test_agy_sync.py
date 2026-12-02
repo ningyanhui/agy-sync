@@ -19,6 +19,15 @@ if str(SCRIPTS_DIR) not in sys.path:
 from agy_sync.bundle_sync import apply_pull, mark_pushed, plan_pull, prepare_push  # noqa: E402
 from agy_sync.config_store import load_sync_config, save_sync_config  # noqa: E402
 from agy_sync.deps_provisioner import check_dependencies, install_dependencies  # noqa: E402
+from agy_sync.gdrive_api import (  # noqa: E402
+    GDriveApiClient,
+    clear_oauth_tokens,
+    load_oauth_store,
+    oauth_status,
+    run_direct_gdrive_sync,
+    save_oauth_client,
+    save_oauth_store,
+)
 from agy_sync.merge_engine import (  # noqa: E402
     apply_file_with_conflict_check,
     extract_portable_config,
@@ -543,6 +552,165 @@ class TestAgySync(unittest.TestCase):
                 os.environ.pop("ANTIGRAVITY_CSRF_TOKEN", None)
             else:
                 os.environ["ANTIGRAVITY_CSRF_TOKEN"] = old_csrf
+            srv.shutdown()
+            srv.server_close()
+
+    def test_oauth_store_and_redaction(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            paths = SyncPaths.discover(home_dir=td)
+            self.assertFalse(oauth_status(paths)["configured"])
+            save_oauth_client(paths, "123456789012345-abcdef.apps.googleusercontent.com", "GOCSPX-supersecret")
+            st = oauth_status(paths)
+            self.assertTrue(st["configured"])
+            self.assertFalse(st["authorized"])
+            self.assertNotIn("GOCSPX-supersecret", json.dumps(st))
+            store = load_oauth_store(paths)
+            store["refreshToken"] = "1//refresh"
+            store["email"] = "user@example.com"
+            save_oauth_store(paths, store)
+            st2 = oauth_status(paths)
+            self.assertTrue(st2["authorized"])
+            self.assertEqual(st2["email"], "user@example.com")
+            self.assertNotIn("1//refresh", json.dumps(st2))
+            clear_oauth_tokens(paths)
+            self.assertFalse(oauth_status(paths)["authorized"])
+
+    def test_direct_gdrive_api_sync_end_to_end(self) -> None:
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        import threading
+        import urllib.parse
+
+        files_db: dict[str, dict[str, Any]] = {}
+        seq = {"n": 1}
+
+        class MockDriveHandler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length)
+                if self.path == "/token":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(b'{"access_token":"tok-fresh","expires_in":3600}')
+                    return
+                if self.path.startswith("/drive/v3/files"):
+                    meta = json.loads(raw.decode("utf-8"))
+                    fid = f"id-{seq['n']}"
+                    seq["n"] += 1
+                    files_db[fid] = {
+                        "id": fid,
+                        "name": meta["name"],
+                        "mimeType": meta.get("mimeType", "application/octet-stream"),
+                        "parents": meta.get("parents", []),
+                        "content": b"",
+                    }
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"id": fid}).encode("utf-8"))
+                    return
+                if self.path.startswith("/upload/drive/v3/files"):
+                    ctype = self.headers.get("Content-Type", "")
+                    boundary = ctype.split("boundary=")[1].encode("ascii")
+                    parts = raw.split(b"--" + boundary)
+                    meta_part = parts[1].split(b"\r\n\r\n", 1)[1].rsplit(b"\r\n", 1)[0]
+                    data_part = parts[2].split(b"\r\n\r\n", 1)[1].rsplit(b"\r\n", 1)[0]
+                    meta = json.loads(meta_part.decode("utf-8"))
+                    fid = f"id-{seq['n']}"
+                    seq["n"] += 1
+                    files_db[fid] = {
+                        "id": fid,
+                        "name": meta["name"],
+                        "mimeType": "application/octet-stream",
+                        "parents": meta.get("parents", []),
+                        "content": data_part,
+                    }
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"id": fid}).encode("utf-8"))
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def do_PATCH(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length)
+                fid = self.path.split("/upload/drive/v3/files/")[1].split("?")[0]
+                files_db[fid]["content"] = raw
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({"id": fid}).encode("utf-8"))
+
+            def do_GET(self) -> None:  # noqa: N802
+                parsed = urllib.parse.urlparse(self.path)
+                if parsed.path.startswith("/drive/v3/files/"):
+                    fid = parsed.path.split("/drive/v3/files/")[1]
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(files_db[fid]["content"])
+                    return
+                if parsed.path == "/drive/v3/files":
+                    qs = urllib.parse.parse_qs(parsed.query)
+                    q = (qs.get("q") or [""])[0]
+                    matched = []
+                    for f in files_db.values():
+                        if "in parents" in q:
+                            pid = q.split("'")[1]
+                            if pid not in f.get("parents", []):
+                                continue
+                        if "name = '" in q:
+                            nm = q.split("name = '")[1].split("'")[0]
+                            if f["name"] != nm:
+                                continue
+                        matched.append({"id": f["id"], "name": f["name"], "mimeType": f["mimeType"]})
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"files": matched}).encode("utf-8"))
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def log_message(self, *args: object) -> None:
+                pass
+
+        srv = HTTPServer(("127.0.0.1", 0), MockDriveHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        base = f"http://127.0.0.1:{srv.server_port}"
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                win_paths = SyncPaths.discover(home_dir=root / "win")
+                mac_paths = SyncPaths.discover(home_dir=root / "mac")
+
+                for p in (win_paths, mac_paths):
+                    save_oauth_client(p, "cid-1", "csec-1")
+                    st = load_oauth_store(p)
+                    st["refreshToken"] = "ref-1"
+                    save_oauth_store(p, st)
+
+                (win_paths.config_dir / "rules").mkdir(parents=True)
+                (win_paths.config_dir / "rules" / "AGENTS.md").write_text("direct sync rule", encoding="utf-8")
+
+                win_cfg = load_sync_config(win_paths)
+                win_cfg.update({"os": "windows", "syncEnabled": True, "transport": "gdrive-api"})
+                save_sync_config(win_paths, win_cfg)
+                win_client = GDriveApiClient(win_paths, api_base=base, upload_base=base, token_url=f"{base}/token")
+                res1 = run_direct_gdrive_sync(win_paths, win_cfg, client=win_client)
+                self.assertTrue(res1["ok"])
+                self.assertGreaterEqual(res1["push"]["uploadedCount"], 2)
+
+                mac_cfg = load_sync_config(mac_paths)
+                mac_cfg.update({"os": "darwin", "syncEnabled": True, "transport": "gdrive-api"})
+                save_sync_config(mac_paths, mac_cfg)
+                mac_client = GDriveApiClient(mac_paths, api_base=base, upload_base=base, token_url=f"{base}/token")
+                res2 = run_direct_gdrive_sync(mac_paths, mac_cfg, client=mac_client)
+                self.assertTrue(res2["ok"])
+                self.assertEqual((mac_paths.config_dir / "rules" / "AGENTS.md").read_text(encoding="utf-8"), "direct sync rule")
+        finally:
             srv.shutdown()
             srv.server_close()
 

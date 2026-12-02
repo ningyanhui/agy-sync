@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
+import time
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -16,6 +18,12 @@ if str(SCRIPTS_DIR) not in sys.path:
 from agy_sync.bundle_sync import apply_pull, prepare_push, scan_local_state  # noqa: E402
 from agy_sync.config_store import load_sync_config, save_sync_config  # noqa: E402
 from agy_sync.deps_provisioner import check_dependencies, install_dependencies  # noqa: E402
+from agy_sync.gdrive_api import (  # noqa: E402
+    clear_oauth_tokens,
+    oauth_status,
+    run_direct_gdrive_sync,
+    save_oauth_client,
+)
 from agy_sync.paths import SyncPaths  # noqa: E402
 from agy_sync.project_matcher import build_projects_view, discover_local_projects, inspect_local_project  # noqa: E402
 from agy_sync.reconcile import (  # noqa: E402
@@ -37,6 +45,7 @@ def _build_state(paths: SyncPaths) -> dict[str, Any]:
         "ok": True,
         "status": status,
         "config": cfg,
+        "oauth": oauth_status(paths),
         "reconciliation": reconciliation,
         "projects": status.get("localProjects", []),
         "projectsView": build_projects_view(paths, cfg),
@@ -216,6 +225,13 @@ def dispatch(action: str, args: dict[str, Any], paths: SyncPaths | None = None) 
     if action == "sync_now":
         transport = cfg.get("transport", "gdrive-cli")
         drive_folder = (cfg.get("driveFolderPath") or "").strip()
+        if transport == "gdrive-api":
+            if not oauth_status(paths).get("authorized"):
+                return {"ok": False, "error": "Google Drive OAuth is not authorized yet. Please save Client ID and sign in first."}
+            sync_res = run_direct_gdrive_sync(paths, cfg)
+            state = _build_state(paths)
+            state["actionResult"] = sync_res
+            return state
         if transport == "drive-folder" and drive_folder:
             root_dst = Path(drive_folder).expanduser() / (cfg.get("driveRootName") or "AntigravitySync")
             pull_res = None
@@ -242,6 +258,57 @@ def dispatch(action: str, args: dict[str, Any], paths: SyncPaths | None = None) 
             "requiresAgent": not bool(trig.get("triggered")),
             "prompt": prompt,
         }
+
+    if action == "oauth_save_client":
+        res = save_oauth_client(
+            paths,
+            str(args.get("clientId") or ""),
+            str(args.get("clientSecret") or ""),
+        )
+        if not res.get("ok"):
+            return res
+        state = _build_state(paths)
+        state["actionResult"] = res
+        return state
+
+    if action == "oauth_logout":
+        res = clear_oauth_tokens(paths)
+        state = _build_state(paths)
+        state["actionResult"] = res
+        return state
+
+    if action == "oauth_start":
+        st = oauth_status(paths)
+        if not st.get("configured"):
+            return {"ok": False, "error": "Please save your Google OAuth Client ID first."}
+        worker = SCRIPTS_DIR / "oauth_callback_worker.py"
+        handshake = paths.plugin_data_dir / "oauth-handshake.json"
+        handshake.parent.mkdir(parents=True, exist_ok=True)
+        handshake.unlink(missing_ok=True)
+
+        popen_kwargs: dict[str, Any] = {
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+            "close_fds": True,
+        }
+        if os.name == "nt":
+            popen_kwargs["creationflags"] = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
+        else:
+            popen_kwargs["start_new_session"] = True
+
+        subprocess.Popen([sys.executable, str(worker), str(handshake)], **popen_kwargs)
+        deadline = time.time() + 4.0
+        while time.time() < deadline:
+            if handshake.exists():
+                try:
+                    data = json.loads(handshake.read_text(encoding="utf-8"))
+                    handshake.unlink(missing_ok=True)
+                    return data
+                except Exception:
+                    pass
+            time.sleep(0.1)
+        return {"ok": False, "error": "Timed out starting local OAuth callback server"}
 
     if action == "deps_check":
         return {"ok": True, "dependencies": check_dependencies(paths)}

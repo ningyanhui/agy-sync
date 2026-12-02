@@ -2,6 +2,11 @@
 
 All notable changes to `agy-sync` are documented in this file.
 
+## [1.1.0] - 2026-12-02
+
+### Added
+- **Standalone Direct Google Drive REST API v3 (`gdrive-api`)**: Added pure Python stdlib OAuth 2.0 (PKCE) + Drive v3 sync engine (`gdrive_api.py`, `oauth_callback_worker.py`). One-click **Sync Now** now executes full two-way sync directly from the Left Sidebar Global view, Right Aux Pane, or CLI with zero chat conversation required.
+
 ## [1.0.1] - 2026-12-02
 
 ### Fixed
