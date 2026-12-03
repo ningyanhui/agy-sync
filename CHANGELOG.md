@@ -2,6 +2,12 @@
 
 All notable changes to `agy-sync` are documented in this file.
 
+## [1.7.1] - 2026-12-03
+
+### Fixed
+- **Windows Long Paths & Line Endings**: Enabled `core.longpaths true`, `core.autocrlf false`, and `core.quotepath false` on the Git sync mirror to support deep `brain/scratch/` paths (>260 chars on Windows) without `Filename too long` errors or CRLF warning churn.
+- **Legacy Conversation Cleanup**: Automatically removes superseded per-conversation `.tar.gz` archives once unpacked into `AntigravitySync/conversations/.../<cid>/`.
+
 ## [1.7.0] - 2026-12-03
 
 ### Added

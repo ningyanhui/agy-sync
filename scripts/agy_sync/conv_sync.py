@@ -422,7 +422,10 @@ def export_conversations_unpacked(
             "fingerprint": conv_fp,
         }
 
+        legacy_tar = conv_dir.parent / f"{cid}.tar.gz"
         if not force_export and prev_hashes.get(f"conv:{cid}") == conv_fp and (conv_dir / "conv-meta.json").exists():
+            if legacy_tar.exists():
+                legacy_tar.unlink(missing_ok=True)
             continue
 
         conv_dir.mkdir(parents=True, exist_ok=True)
@@ -482,6 +485,8 @@ def export_conversations_unpacked(
         elif ann_dst.exists():
             ann_dst.unlink(missing_ok=True)
 
+        if legacy_tar.exists():
+            legacy_tar.unlink(missing_ok=True)
         exported_dirs.append({"conversationId": cid, "dirRel": dir_rel, "fingerprint": conv_fp})
 
     return {

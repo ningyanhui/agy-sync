@@ -97,6 +97,10 @@ def ensure_git_mirror(paths: SyncPaths, repo_url: str, branch: str = "main") -> 
         if res_init.returncode != 0:
             raise RuntimeError(f"git init failed: {res_init.stderr.strip() or res_init.stdout.strip()}")
 
+    _run_git(["config", "core.longpaths", "true"], mirror)
+    _run_git(["config", "core.autocrlf", "false"], mirror)
+    _run_git(["config", "core.quotepath", "false"], mirror)
+
     cur_remote = _run_git(["remote", "get-url", "origin"], mirror)
     if cur_remote.returncode == 0:
         if cur_remote.stdout.strip() != repo_url:
