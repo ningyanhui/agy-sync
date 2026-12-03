@@ -130,6 +130,23 @@ const I18N = {
     undoBtn: '撤销',
     currentDeviceBadge: '当前设备',
     pendingRemoveBadge: '待移除',
+    autoSyncLabel: '定时自动检查与同步',
+    autoSyncHint: '关闭后停止周期拉取，仅在您点击「一键立即同步」或模块「拉取 / 推送」时才消耗流量。',
+    pullBtn: '拉取',
+    pushBtn: '推送',
+    pullScopeBtn: '拉取本区',
+    pushScopeBtn: '推送本区',
+    guideToggle: '收起/展开',
+    guideOverviewTitle: '使用说明 · 同步总览与手动控制',
+    guideOverviewBody: '关闭下方「定时自动检查」后后台零流量消耗；需要同步时可点右上角「一键立即同步」，或在每个模块右侧单独点「拉取 / 推送」。会话同步完整保留 brain/.system_generated/ 与 brain/scratch/ 记忆。',
+    guideReconcileTitle: '使用说明 · Skills 与插件对账',
+    guideReconcileBody: '按 Plugins、Rules、Skills 分区管理；关闭开关保留「仅本机」。调整后可直接点下方「拉取本区 / 推送本区」立即同步，无需全量同步。',
+    guideProjectsTitle: '使用说明 · 项目与会话同步',
+    guideProjectsBody: '双端均有同一 Git 仓库或绑定同一别名时，自动增量同步历史对话与 brain/ 产物（完整保留 .system_generated 与 scratch 记忆）并自动重写跨系统路径。',
+    guideSecretsTitle: '使用说明 · 密钥与环境变量同步',
+    guideSecretsBody: '默认关闭，仅勾选的文件和变量会同步。强烈建议设置同步口令进行端到端加密后再推送，支持单独拉取/推送密钥模块。',
+    guideDepsTitle: '使用说明 · 依赖检测与自动快照',
+    guideDepsBody: '换机拉取后可一键检测并补装缺失的 npm / Python / MCP 依赖。每次拉取或删除前均会自动生成快照，支持随时一键回滚。',
   },
   en: {
     loadingSubtitle: 'Loading sync status...',
@@ -262,6 +279,23 @@ const I18N = {
     undoBtn: 'Undo',
     currentDeviceBadge: 'This Device',
     pendingRemoveBadge: 'Pending Removal',
+    autoSyncLabel: 'Scheduled Auto-Check & Sync',
+    autoSyncHint: 'Turn off to stop periodic background polling and save bandwidth; sync only when you click Sync Now or a module Pull/Push button.',
+    pullBtn: 'Pull',
+    pushBtn: 'Push',
+    pullScopeBtn: 'Pull Section',
+    pushScopeBtn: 'Push Section',
+    guideToggle: 'Toggle',
+    guideOverviewTitle: 'Guide · Overview & Manual Control',
+    guideOverviewBody: 'Disable Scheduled Auto-Check below for zero background traffic. Use Sync Now or per-module Pull / Push buttons anytime. Conversation sync preserves 100% of brain/.system_generated/ and brain/scratch/.',
+    guideReconcileTitle: 'Guide · Skills & Plugins Reconciliation',
+    guideReconcileBody: 'Manage Plugins, Rules, and Skills by section. Turn off any item to keep it local-only, then click Pull Section / Push Section to sync without waiting for a full run.',
+    guideProjectsTitle: 'Guide · Projects & Conversations',
+    guideProjectsBody: 'When both devices share a Git remote or alias, chat history and brain/ artifacts (including .system_generated and scratch) sync incrementally with automatic cross-OS path rewriting.',
+    guideSecretsTitle: 'Guide · Secrets & Env Vars',
+    guideSecretsBody: 'Disabled by default; only explicitly checked files and env vars sync. Set a passphrase for PBKDF2+HMAC encryption, and use Pull/Push Section to sync secrets independently.',
+    guideDepsTitle: 'Guide · Dependencies & Snapshots',
+    guideDepsBody: 'Detect and install missing npm / Python / MCP dependencies after pulling on a new machine. Snapshots are created automatically before every pull or confirmed deletion.',
   },
 };
 
@@ -419,10 +453,14 @@ function renderState(state) {
           <div class="row-title">${escapeHtml(title)}</div>
           <div class="row-sub">${escapeHtml(desc)}</div>
         </div>
-        <label class="switch-wrap">
-          <input type="checkbox" data-module="${mk}" ${checked ? 'checked' : ''} />
-          <span class="slider"></span>
-        </label>
+        <div class="mod-actions">
+          <button class="btn xs" type="button" data-mod-sync-dir="pull" data-mod-sync-name="${mk}">${escapeHtml(t('pullBtn'))}</button>
+          <button class="btn xs" type="button" data-mod-sync-dir="push" data-mod-sync-name="${mk}">${escapeHtml(t('pushBtn'))}</button>
+          <label class="switch-wrap">
+            <input type="checkbox" data-module="${mk}" ${checked ? 'checked' : ''} />
+            <span class="slider"></span>
+          </label>
+        </div>
       </div>
     `;
   }).join('');
@@ -438,6 +476,15 @@ function renderState(state) {
       }
     });
   });
+
+  modBox.querySelectorAll('button[data-mod-sync-dir]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      triggerSync({ direction: btn.dataset.modSyncDir, modules: [btn.dataset.modSyncName] });
+    });
+  });
+
+  const autoSyncEl = document.getElementById('autoSyncToggle');
+  if (autoSyncEl) autoSyncEl.checked = cfg.autoSyncEnabled !== false;
 
   const trSelect = document.getElementById('transportSelect');
   trSelect.value = ['git-repo', 'drive-folder', 'gdrive-cli'].includes(cfg.transport) ? cfg.transport : 'gdrive-cli';
@@ -1322,6 +1369,19 @@ document.getElementById('createGhRepoBtn')?.addEventListener('click', async () =
   }
 });
 
+document.getElementById('autoSyncToggle')?.addEventListener('change', async (e) => {
+  const zh = activeLang() === 'zh';
+  try {
+    const next = await api('/api/configure', { autoSyncEnabled: e.target.checked });
+    renderState(next);
+    showToast(e.target.checked
+      ? (zh ? '已开启定时自动检查' : 'Scheduled auto-check enabled')
+      : (zh ? '已关闭定时自动检查（零后台流量）' : 'Scheduled auto-check disabled (zero background traffic)'));
+  } catch (err) {
+    showToast(err.message);
+  }
+});
+
 document.getElementById('saveTransportBtn').addEventListener('click', async () => {
   try {
     const next = await api('/api/configure', {
@@ -1338,7 +1398,7 @@ document.getElementById('saveTransportBtn').addEventListener('click', async () =
   }
 });
 
-document.getElementById('syncNowBtn').addEventListener('click', async () => {
+async function triggerSync({ direction = 'both', modules = null, compact = false } = {}) {
   const btn = document.getElementById('syncNowBtn');
   btn.disabled = true;
   btn.textContent = t('syncing');
@@ -1346,7 +1406,10 @@ document.getElementById('syncNowBtn').addEventListener('click', async () => {
   const zh = activeLang() === 'zh';
   let keepDisabled = false;
   try {
-    const res = await api('/api/sync-now', {});
+    const payload = { direction };
+    if (Array.isArray(modules) && modules.length > 0) payload.modules = modules;
+    if (compact) payload.compact = true;
+    const res = await api('/api/sync-now', payload);
     if (res.alreadyRunning) {
       keepDisabled = true;
       renderProgressCard(res.progress);
@@ -1359,7 +1422,9 @@ document.getElementById('syncNowBtn').addEventListener('click', async () => {
       keepDisabled = true;
       renderProgressCard(res.progress);
       startProgressPolling();
-      showToast(zh ? '已开始后台双向同步' : 'Started background sync');
+      const dirLabel = direction === 'pull' ? (zh ? '拉取' : 'pull') : (direction === 'push' ? (zh ? '推送' : 'push') : (zh ? '双向同步' : 'sync'));
+      const modLabel = (Array.isArray(modules) && modules.length > 0) ? ` (${modules.join(', ')})` : '';
+      showToast(zh ? `已开始后台${dirLabel}${modLabel}` : `Started background ${dirLabel}${modLabel}`);
       return;
     }
 
@@ -1416,7 +1481,34 @@ document.getElementById('syncNowBtn').addEventListener('click', async () => {
       btn.textContent = t('syncNow');
     }
   }
+}
+
+document.getElementById('syncNowBtn').addEventListener('click', () => triggerSync({ direction: 'both' }));
+
+document.querySelectorAll('[data-sync-dir]').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    const rawMods = (btn.dataset.syncModules || '').split(',').map((s) => s.trim()).filter(Boolean);
+    triggerSync({ direction: btn.dataset.syncDir, modules: rawMods });
+  });
 });
+
+(function initGuideCards() {
+  let collapsed = {};
+  try {
+    collapsed = JSON.parse(localStorage.getItem('agySyncCollapsedGuides') || '{}');
+  } catch {}
+  document.querySelectorAll('.guide-card[data-guide-id]').forEach((card) => {
+    const id = card.dataset.guideId;
+    if (collapsed[id]) card.classList.add('collapsed');
+    card.querySelector('.guide-head')?.addEventListener('click', () => {
+      card.classList.toggle('collapsed');
+      collapsed[id] = card.classList.contains('collapsed');
+      try {
+        localStorage.setItem('agySyncCollapsedGuides', JSON.stringify(collapsed));
+      } catch {}
+    });
+  });
+})();
 
 document.getElementById('refreshBtn').addEventListener('click', loadAll);
 

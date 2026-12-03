@@ -13,7 +13,12 @@ from pathlib import Path
 from typing import Any
 
 from .config_store import load_sync_config, save_sync_config, utc_now_iso
-from .conv_sync import export_eligible_conversations, import_conversation_archive
+from .conv_sync import (
+    export_conversations_unpacked,
+    export_eligible_conversations,
+    import_conversation_archive,
+    import_conversation_dir,
+)
 from .deps_provisioner import (
     build_dependencies_manifest,
     check_dependencies,
@@ -45,6 +50,26 @@ def _effective_ignores(sync_config: dict[str, Any]) -> list[str]:
     base = list(sync_config.get("ignorePatterns") or [])
     base.extend(excluded_items_to_ignore_patterns(sync_config.get("excludedItems")))
     return base
+
+
+def _effective_modules(sync_config: dict[str, Any], target_modules: list[str] | None = None) -> dict[str, bool]:
+    mods = dict(sync_config.get("modules") or {})
+    if not target_modules:
+        return mods
+    allowed = set(str(x) for x in target_modules if x)
+    return {k: (k in allowed and bool(mods.get(k, k != "secrets"))) for k in set(mods.keys()) | allowed}
+
+
+def _module_matches_logical(logical: str, active_modules: set[str]) -> bool:
+    if logical == "gemini/settings.json" or logical in ("config/hooks.json", "config/mcp_config.json") or logical.startswith(("config/rules/", "config/skills/")):
+        return "config" in active_modules
+    if logical.startswith("config/plugins/"):
+        return "plugins" in active_modules
+    if logical.startswith("agents/skills/"):
+        return "agentsSkills" in active_modules
+    if logical.startswith(("mempalace/", "gemini/memories/")):
+        return "memories" in active_modules
+    return "config" in active_modules
 
 
 def _collect_config_files(paths: SyncPaths, sync_config: dict[str, Any]) -> list[tuple[str, Path]]:
@@ -208,11 +233,14 @@ def prepare_push(
     paths: SyncPaths,
     sync_config: dict[str, Any],
     include_conversations: bool | None = None,
+    target_modules: list[str] | None = None,
 ) -> dict[str, Any]:
     """Build staged bundles in PLUGIN_DATA/staging/push and return upload plan (or sync to driveFolderPath)."""
     staging = paths.staging_push_dir
     staging.mkdir(parents=True, exist_ok=True)
-    modules = sync_config.get("modules") or {}
+    modules = _effective_modules(sync_config, target_modules)
+    effective_cfg = dict(sync_config)
+    effective_cfg["modules"] = modules
     do_proj_convs = bool(modules.get("conversations", True))
     do_global_convs = bool(modules.get("globalConversations", True))
     do_convs = (do_proj_convs or do_global_convs) if include_conversations is None else bool(include_conversations)
@@ -293,7 +321,7 @@ def prepare_push(
             "syncedAt": now_iso,
         }
 
-    raw_cfg_files = _collect_config_files(paths, sync_config)
+    raw_cfg_files = _collect_config_files(paths, effective_cfg)
     cfg_files = [
         (logical, ap)
         for logical, ap in raw_cfg_files
@@ -355,7 +383,7 @@ def prepare_push(
     new_hashes: dict[str, str] = {k: v["sha256"] for k, v in cfg_hashes.items()}
 
     if modules.get("memories", True):
-        mem_files = _collect_memory_files(paths, sync_config)
+        mem_files = _collect_memory_files(paths, effective_cfg)
         mem_ignores = _effective_ignores(sync_config)
         local_mem_logicals = {logical for logical, _ in mem_files}
         preserved_mem_entries: list[tuple[str, bytes, float]] = []
@@ -450,7 +478,7 @@ def prepare_push(
 
     secrets_res = build_secrets_bundle(
         paths,
-        sync_config,
+        effective_cfg,
         staging / SECRETS_BUNDLE_FILENAME,
         prev_remote_bundle=prev_secrets_bundle if prev_secrets_bundle.exists() else None,
     )
@@ -659,6 +687,7 @@ def apply_pull(
     staging_dir: str | Path | None = None,
     dry_run: bool = False,
     auto_install_deps: bool = True,
+    target_modules: list[str] | None = None,
 ) -> dict[str, Any]:
     """Apply downloaded bundles with automatic snapshot, 3-way merge, conflict preservation, and dep install."""
     if staging_dir:
@@ -679,7 +708,7 @@ def apply_pull(
     base_hashes: dict[str, str] = dict(sync_config.get("lastSyncedHashes") or {})
     new_hashes: dict[str, str] = dict(base_hashes)
     ignores = _effective_ignores(sync_config)
-    modules = sync_config.get("modules") or {}
+    modules = _effective_modules(sync_config, target_modules)
 
     # Collect target files for snapshot if not dry_run
     snapshot_targets: list[Path] = []
@@ -847,6 +876,408 @@ def apply_pull(
 
     reconciliation = reconcile_inventory(paths, sync_config, remote_meta=meta)
 
+    return {
+        "ok": True,
+        "dryRun": dry_run,
+        "snapshotId": snap_id,
+        "files": file_stats,
+        "configChanges": config_changes,
+        "restartRecommended": bool(config_changes),
+        "conversations": conv_results,
+        "dependencies": dep_result,
+        "reconciliation": reconciliation,
+        "secrets": secrets_apply_res,
+    }
+
+
+def export_unpacked_tree_for_git(
+    paths: SyncPaths,
+    sync_config: dict[str, Any],
+    sync_root: Path,
+    target_modules: list[str] | None = None,
+) -> dict[str, Any]:
+    """Export unpacked incremental file tree + unpacked conversations into git mirror sync_root."""
+    sync_root.mkdir(parents=True, exist_ok=True)
+    modules = _effective_modules(sync_config, target_modules)
+    effective_cfg = dict(sync_config)
+    effective_cfg["modules"] = modules
+    active_mod_set = {k for k, v in modules.items() if v}
+
+    existing_remote: dict[str, Any] = {}
+    meta_path = sync_root / "sync-meta.json"
+    if meta_path.exists():
+        try:
+            existing_remote = json.loads(meta_path.read_text(encoding="utf-8"))
+        except Exception:
+            existing_remote = {}
+
+    existing_devices: dict[str, Any] = dict(existing_remote.get("devices") or {})
+    existing_remote_items: dict[str, Any] = dict(existing_remote.get("itemsManifest") or {})
+    existing_remote_tombstones: dict[str, Any] = dict(existing_remote.get("tombstones") or {})
+
+    local_projects = discover_local_projects(paths, sync_config)
+    excluded_projects = set(str(x) for x in (sync_config.get("excludedProjects") or []))
+    active_projects = {cid: p for cid, p in local_projects.items() if cid not in excluded_projects}
+    device_id = sync_config["deviceId"]
+
+    for rem_dev_id in set(str(x) for x in (sync_config.get("pendingDeviceRemovals") or []) if x):
+        if rem_dev_id != device_id:
+            existing_devices.pop(rem_dev_id, None)
+
+    existing_devices[device_id] = {
+        "deviceId": device_id,
+        "deviceName": sync_config.get("deviceName", ""),
+        "os": sync_config.get("os", ""),
+        "updatedAt": utc_now_iso(),
+        "projects": sorted(active_projects.keys()),
+        "projectDetails": {
+            cid: {
+                "canonicalId": cid,
+                "repoName": p.get("repoName", ""),
+                "gitRemote": p.get("gitRemote", ""),
+                "matchMethod": p.get("matchMethod", ""),
+            }
+            for cid, p in active_projects.items()
+        },
+    }
+
+    local_items = build_local_items_manifest(paths, sync_config)
+    tombstones = compute_local_tombstones(local_items, sync_config, existing_remote_tombstones)
+    active_tombstone_keys = set(tombstones.keys())
+
+    merged_items_manifest: dict[str, Any] = {
+        k: v for k, v in existing_remote_items.items() if k not in active_tombstone_keys
+    }
+    known_after_push: dict[str, Any] = dict(sync_config.get("knownSyncedItems") or {})
+    now_iso = utc_now_iso()
+    for k, item in local_items.items():
+        if item.get("excluded") or k in active_tombstone_keys:
+            continue
+        merged_items_manifest[k] = {
+            "itemKey": k,
+            "kind": item["kind"],
+            "name": item["name"],
+            "sha256": item["sha256"],
+            "mtime": item["mtime"],
+            "catalogId": item.get("catalogId", ""),
+        }
+        known_after_push[k] = {
+            "kind": item["kind"],
+            "name": item["name"],
+            "sha256": item["sha256"],
+            "syncedAt": now_iso,
+        }
+
+    tree_dir = sync_root / "tree"
+    tree_dir.mkdir(parents=True, exist_ok=True)
+    raw_files = _collect_config_files(paths, effective_cfg) + _collect_memory_files(paths, effective_cfg)
+    active_files = [
+        (logical, ap)
+        for logical, ap in raw_files
+        if not any(item_key_matches_logical(tk, logical) for tk in active_tombstone_keys)
+    ]
+
+    prev_hashes: dict[str, str] = dict(sync_config.get("lastSyncedHashes") or {})
+    new_hashes: dict[str, str] = dict(prev_hashes)
+    manifest_files: dict[str, Any] = {}
+    manifest_path = sync_root / "tree-manifest.json"
+    if manifest_path.exists():
+        try:
+            manifest_files = json.loads(manifest_path.read_text(encoding="utf-8")).get("files") or {}
+        except Exception:
+            manifest_files = {}
+
+    local_logicals: set[str] = set()
+    copied_count = 0
+    for logical, abs_path in active_files:
+        local_logicals.add(logical)
+        data = abs_path.read_bytes()
+        h = sha256_bytes(data)
+        mtime = abs_path.stat().st_mtime
+        new_hashes[logical] = h
+        manifest_files[logical] = {"sha256": h, "mtime": mtime, "size": len(data)}
+        dst = safe_join(tree_dir, logical)
+        if dst is None:
+            continue
+        if not dst.exists() or sha256_bytes(dst.read_bytes()) != h:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(abs_path, dst)
+            copied_count += 1
+
+    # Remove files in tree/ that belong to an active pushed module and were deleted/tombstoned locally
+    for existing_f in list(tree_dir.rglob("*")):
+        if not existing_f.is_file():
+            continue
+        rel_logical = existing_f.relative_to(tree_dir).as_posix()
+        is_tombstoned = any(item_key_matches_logical(tk, rel_logical) for tk in active_tombstone_keys)
+        belongs_active = _module_matches_logical(rel_logical, active_mod_set)
+        if is_tombstoned or (belongs_active and rel_logical not in local_logicals and rel_logical in prev_hashes and not any(item_key_matches_logical(mk, rel_logical) for mk in merged_items_manifest)):
+            existing_f.unlink(missing_ok=True)
+            manifest_files.pop(rel_logical, None)
+
+    (sync_root / "tree-manifest.json").write_text(
+        json.dumps({"schemaVersion": 1, "files": manifest_files}, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+
+    if modules.get("config", True):
+        portable_cfg: dict[str, Any] = {}
+        if paths.config_json_path.exists():
+            try:
+                portable_cfg = extract_portable_config(json.loads(paths.config_json_path.read_text(encoding="utf-8")))
+            except Exception:
+                portable_cfg = {}
+        (sync_root / "config-portable.json").write_text(
+            json.dumps(portable_cfg, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+
+    deps_manifest = build_dependencies_manifest(paths, sync_config)
+    if deps_manifest.get("marketplacePlugins"):
+        deps_manifest["marketplacePlugins"] = [
+            mp for mp in deps_manifest["marketplacePlugins"]
+            if f"marketplace-plugin:{mp.get('dir', '')}" not in active_tombstone_keys
+        ]
+    (sync_root / "dependencies-manifest.json").write_text(
+        json.dumps(deps_manifest, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+
+    conv_summary = {"exportedCount": 0, "totalIndexed": 0, "skippedOversized": []}
+    do_convs = modules.get("conversations", True) or modules.get("globalConversations", True)
+    if do_convs:
+        conv_idx_path = sync_root / "conversations-index.json"
+        existing_conv_idx: dict[str, Any] = {}
+        if conv_idx_path.exists():
+            try:
+                existing_conv_idx = json.loads(conv_idx_path.read_text(encoding="utf-8")).get("conversations") or {}
+            except Exception:
+                existing_conv_idx = {}
+
+        conv_res = export_conversations_unpacked(
+            paths,
+            sync_config,
+            sync_root / "conversations",
+            include_global=bool(modules.get("globalConversations", True)),
+            include_projects=bool(modules.get("conversations", True)),
+        )
+        merged_convs = dict(existing_conv_idx)
+        merged_convs.update(conv_res.get("conversations") or {})
+        conv_idx_path.write_text(
+            json.dumps({"schemaVersion": 2, "conversations": merged_convs}, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        for cid, entry in (conv_res.get("conversations") or {}).items():
+            new_hashes[f"conv:{cid}"] = entry["fingerprint"]
+        conv_summary = {
+            "exportedCount": len(conv_res.get("exported") or []),
+            "totalIndexed": len(merged_convs),
+            "skippedOversized": conv_res.get("skippedOversized") or [],
+        }
+
+    secrets_res = build_secrets_bundle(
+        paths,
+        effective_cfg,
+        sync_root / SECRETS_BUNDLE_FILENAME,
+        prev_remote_bundle=(sync_root / SECRETS_BUNDLE_FILENAME) if (sync_root / SECRETS_BUNDLE_FILENAME).exists() else None,
+    )
+    if secrets_res.get("included"):
+        secrets_index: dict[str, Any] = {
+            "encrypted": bool(secrets_res.get("encrypted", False)),
+            "fileIds": secrets_res.get("fileIds", []),
+            "envNames": secrets_res.get("envNames", []),
+        }
+    else:
+        secrets_index = existing_remote.get("secretsIndex") if isinstance(existing_remote.get("secretsIndex"), dict) else {}
+
+    meta_obj = {
+        "schemaVersion": 2,
+        "latestDeviceId": device_id,
+        "updatedAt": now_iso,
+        "devices": existing_devices,
+        "itemsManifest": merged_items_manifest,
+        "tombstones": tombstones,
+        "dependenciesManifest": deps_manifest,
+        "secretsIndex": secrets_index,
+    }
+    meta_path.write_text(json.dumps(meta_obj, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    legacy_removed = False
+    for old_tar in (sync_root / "config-bundle.tar.gz", sync_root / "memories-bundle.tar.gz"):
+        if old_tar.exists():
+            old_tar.unlink(missing_ok=True)
+            legacy_removed = True
+
+    staging = paths.staging_push_dir
+    staging.mkdir(parents=True, exist_ok=True)
+    (staging / "pending-hashes.json").write_text(json.dumps(new_hashes, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    (staging / "pending-known-items.json").write_text(json.dumps(known_after_push, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    return {
+        "ok": True,
+        "copiedFiles": copied_count,
+        "legacyRemoved": legacy_removed,
+        "conversations": conv_summary,
+    }
+
+
+def apply_pull_from_git_tree(
+    paths: SyncPaths,
+    sync_config: dict[str, Any],
+    sync_root: Path,
+    dry_run: bool = False,
+    auto_install_deps: bool = True,
+    target_modules: list[str] | None = None,
+) -> dict[str, Any]:
+    """Pull from unpacked Git tree (with automatic fallback to legacy bundle tarballs)."""
+    tree_dir = sync_root / "tree"
+    if not tree_dir.exists():
+        return apply_pull(paths, sync_config, staging_dir=sync_root, dry_run=dry_run, auto_install_deps=auto_install_deps, target_modules=target_modules)
+
+    meta: dict[str, Any] = {}
+    meta_file = sync_root / "sync-meta.json"
+    if meta_file.exists():
+        meta = json.loads(meta_file.read_text(encoding="utf-8"))
+    remote_device_id = str(meta.get("latestDeviceId") or "remote")
+    remote_tombstones = meta.get("tombstones") or {}
+    modules = _effective_modules(sync_config, target_modules)
+    active_mod_set = {k for k, v in modules.items() if v}
+    ignores = _effective_ignores(sync_config)
+
+    base_hashes: dict[str, str] = dict(sync_config.get("lastSyncedHashes") or {})
+    new_hashes: dict[str, str] = dict(base_hashes)
+
+    manifest_files: dict[str, Any] = {}
+    tm_path = sync_root / "tree-manifest.json"
+    if tm_path.exists():
+        try:
+            manifest_files = json.loads(tm_path.read_text(encoding="utf-8")).get("files") or {}
+        except Exception:
+            manifest_files = {}
+
+    snapshot_targets: list[Path] = []
+    if paths.config_json_path.exists():
+        snapshot_targets.append(paths.config_json_path)
+
+    candidate_files: list[tuple[str, Path]] = []
+    for f in sorted(tree_dir.rglob("*")):
+        if not f.is_file():
+            continue
+        logical = f.relative_to(tree_dir).as_posix()
+        if not _module_matches_logical(logical, active_mod_set):
+            continue
+        if any(item_key_matches_logical(tk, logical) for tk in remote_tombstones):
+            continue
+        excluded, _ = is_excluded(logical, ignores)
+        if excluded:
+            continue
+        dest = _logical_to_dest_path(paths, logical)
+        if dest is None:
+            continue
+        candidate_files.append((logical, f))
+        if dest.exists():
+            snapshot_targets.append(dest)
+
+    snap_id = ""
+    if not dry_run:
+        snap_id = create_snapshot(
+            paths,
+            "pre-pull",
+            snapshot_targets,
+            include_summaries_db=bool(modules.get("conversations", True) or modules.get("globalConversations", True)),
+        )
+
+    config_changes: list[str] = []
+    portable_path = sync_root / "config-portable.json"
+    if portable_path.exists() and modules.get("config", True):
+        remote_portable = json.loads(portable_path.read_text(encoding="utf-8"))
+        local_cfg = {}
+        if paths.config_json_path.exists():
+            try:
+                local_cfg = json.loads(paths.config_json_path.read_text(encoding="utf-8"))
+            except Exception:
+                local_cfg = {}
+        merged_cfg, chg = merge_portable_into_local_config(local_cfg, remote_portable)
+        config_changes.extend(chg)
+        if chg and not dry_run:
+            paths.config_json_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_c = paths.config_json_path.with_name(f"{paths.config_json_path.name}.{os.getpid()}.tmp")
+            tmp_c.write_text(json.dumps(merged_cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            os.replace(tmp_c, paths.config_json_path)
+
+    file_stats = {"added": 0, "updated": 0, "unchanged": 0, "kept_local": 0, "conflicts": []}
+    for logical, src_f in candidate_files:
+        dest = _logical_to_dest_path(paths, logical)
+        if dest is None:
+            continue
+        incoming_bytes = src_f.read_bytes()
+        fmeta = manifest_files.get(logical) or {}
+        remote_mtime = float(fmeta.get("mtime") or src_f.stat().st_mtime or 0)
+        base_h = base_hashes.get(logical, "")
+        if not dry_run:
+            res = apply_file_with_conflict_check(dest, incoming_bytes, base_h, remote_device_id, remote_mtime)
+            act = res["action"]
+            if act == "conflict":
+                file_stats["conflicts"].append(res)
+            else:
+                file_stats[act] = file_stats.get(act, 0) + 1
+            new_hashes[logical] = res["hash"]
+
+    local_projects = discover_local_projects(paths, sync_config)
+    conv_results: list[dict[str, Any]] = []
+    conv_root = sync_root / "conversations"
+    if (modules.get("conversations", True) or modules.get("globalConversations", True)) and conv_root.exists():
+        imported_cids: set[str] = set()
+        for meta_f in sorted(conv_root.rglob("conv-meta.json")):
+            c_dir = meta_f.parent
+            imported_cids.add(c_dir.name)
+            res = import_conversation_dir(paths, sync_config, c_dir, local_projects, dry_run=dry_run)
+            conv_results.append(res)
+        for arc in sorted(conv_root.rglob("*.tar.gz")):
+            cid_stem = arc.name[:-len(".tar.gz")] if arc.name.endswith(".tar.gz") else arc.stem
+            if cid_stem in imported_cids:
+                continue
+            res = import_conversation_archive(paths, sync_config, arc, local_projects, dry_run=dry_run)
+            conv_results.append(res)
+
+    deps_manifest = meta.get("dependenciesManifest")
+    dm_path = sync_root / "dependencies-manifest.json"
+    if dm_path.exists():
+        try:
+            deps_manifest = json.loads(dm_path.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+
+    if auto_install_deps and not dry_run and ("plugins" in active_mod_set or "config" in active_mod_set or "agentsSkills" in active_mod_set):
+        dep_result = install_dependencies(paths, manifest=deps_manifest, dry_run=False)
+    else:
+        dep_result = check_dependencies(paths, manifest=deps_manifest)
+
+    if not dry_run:
+        sync_config["lastPullAt"] = utc_now_iso()
+        sync_config["lastSyncedTransport"] = sync_config.get("transport", "git-repo")
+        sync_config["lastSyncedHashes"] = new_hashes
+        known = dict(sync_config.get("knownSyncedItems") or {})
+        post_items = build_local_items_manifest(paths, sync_config)
+        now_iso = sync_config["lastPullAt"]
+        for k, item in post_items.items():
+            if not item.get("excluded"):
+                known[k] = {
+                    "kind": item["kind"],
+                    "name": item["name"],
+                    "sha256": item["sha256"],
+                    "syncedAt": now_iso,
+                }
+        sync_config["knownSyncedItems"] = known
+        save_sync_config(paths, sync_config)
+
+    secrets_apply_res: dict[str, Any] | None = None
+    secrets_bundle_path = sync_root / SECRETS_BUNDLE_FILENAME
+    if modules.get("secrets", False) and secrets_bundle_path.exists():
+        secrets_apply_res = apply_secrets_bundle(paths, sync_config, secrets_bundle_path, dry_run=dry_run)
+        sync_config = load_sync_config(paths)
+
+    reconciliation = reconcile_inventory(paths, sync_config, remote_meta=meta)
     return {
         "ok": True,
         "dryRun": dry_run,

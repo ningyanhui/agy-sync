@@ -1,7 +1,7 @@
 {
   "name": "agy-sync",
   "displayName": "Antigravity Sync",
-  "version": "1.6.0",
+  "version": "1.7.0",
   "description": "Cross-device Antigravity synchronization via Google Drive for Windows and macOS with a visual Sidecar & MCP App control panel: syncs configs, rules, skills, plugins, memories, shared-project conversations, itemized reconciliation, tombstone deletion confirmation, and auto-installs missing dependencies.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

@@ -18,9 +18,16 @@ from agy_sync.paths import SyncPaths  # noqa: E402
 from agy_sync.progress import update_progress  # noqa: E402
 
 
-def run_worker(paths: SyncPaths, transport_override: str = "") -> int:
+def run_worker(
+    paths: SyncPaths,
+    transport_override: str = "",
+    direction: str = "both",
+    modules: list[str] | None = None,
+    compact: bool = False,
+) -> int:
     cfg = load_sync_config(paths)
     transport = transport_override or str(cfg.get("transport") or "drive-folder")
+    dir_mode = direction if direction in ("both", "pull", "push") else "both"
     now = utc_now_iso()
     update_progress(
         paths,
@@ -38,7 +45,7 @@ def run_worker(paths: SyncPaths, transport_override: str = "") -> int:
 
     try:
         if transport == "git-repo":
-            res = run_git_repo_sync(paths, cfg)
+            res = run_git_repo_sync(paths, cfg, direction=dir_mode, target_modules=modules, compact=compact)
         elif transport == "drive-folder":
             folder = (cfg.get("driveFolderPath") or "").strip()
             if not folder:
@@ -49,25 +56,28 @@ def run_worker(paths: SyncPaths, transport_override: str = "") -> int:
                 percent=15,
                 detail="Checking mirrored Drive folder...",
             )
-            plan = plan_pull(paths, cfg)
             pull_res = None
-            if plan.get("ok"):
+            if dir_mode in ("both", "pull"):
+                plan = plan_pull(paths, cfg)
+                if plan.get("ok"):
+                    update_progress(
+                        paths,
+                        stage="apply_pull",
+                        percent=45,
+                        detail="Applying updates from Drive folder...",
+                    )
+                    pull_res = apply_pull(paths, cfg, dry_run=False, auto_install_deps=True, target_modules=modules)
+                    cfg = load_sync_config(paths)
+            push_res = None
+            if dir_mode in ("both", "push"):
                 update_progress(
                     paths,
-                    stage="apply_pull",
-                    percent=45,
-                    detail="Applying updates from Drive folder...",
+                    stage="pack_push",
+                    percent=70,
+                    detail="Copying local changes to Drive folder...",
                 )
-                pull_res = apply_pull(paths, cfg, dry_run=False, auto_install_deps=True)
-                cfg = load_sync_config(paths)
-            update_progress(
-                paths,
-                stage="pack_push",
-                percent=70,
-                detail="Copying local changes to Drive folder...",
-            )
-            push_res = prepare_push(paths, cfg)
-            res = {"ok": True, "mode": "drive-folder", "pull": pull_res, "push": push_res}
+                push_res = prepare_push(paths, cfg, target_modules=modules)
+            res = {"ok": True, "mode": "drive-folder", "direction": dir_mode, "pull": pull_res, "push": push_res}
         else:
             raise RuntimeError(f"Unsupported background transport: {transport}")
 
@@ -101,13 +111,17 @@ def main() -> int:
     parser.add_argument("--home-dir", default="", help="Override home directory")
     parser.add_argument("--plugin-data-dir", default="", help="Override plugin data directory")
     parser.add_argument("--transport", default="", help="Override transport")
+    parser.add_argument("--direction", default="both", help="Sync direction: both, pull, or push")
+    parser.add_argument("--modules", default="", help="Comma-separated module keys to sync")
+    parser.add_argument("--compact", action="store_true", help="Compact Git mirror history")
     args = parser.parse_args()
 
     paths = SyncPaths.discover(
         home_dir=args.home_dir or None,
         plugin_data_dir=args.plugin_data_dir or None,
     )
-    return run_worker(paths, transport_override=args.transport)
+    mod_list = [m.strip() for m in args.modules.split(",") if m.strip()] if args.modules else None
+    return run_worker(paths, transport_override=args.transport, direction=args.direction, modules=mod_list, compact=bool(args.compact))
 
 
 if __name__ == "__main__":

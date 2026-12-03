@@ -18,7 +18,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 from agy_sync.bundle_sync import apply_pull, prepare_push, scan_local_state  # noqa: E402
 from agy_sync.config_store import load_sync_config, save_sync_config, utc_now_iso  # noqa: E402
 from agy_sync.deps_provisioner import check_dependencies, install_dependencies  # noqa: E402
-from agy_sync.git_transport import create_private_github_repo  # noqa: E402
+from agy_sync.git_transport import create_private_github_repo, has_remote_git_changes  # noqa: E402
 from agy_sync.paths import SyncPaths, resolve_remote_cache_dir  # noqa: E402
 from agy_sync.progress import clear_progress, read_progress, update_progress  # noqa: E402
 from agy_sync.project_matcher import build_projects_view, discover_local_projects, inspect_local_project  # noqa: E402
@@ -96,7 +96,14 @@ def _can_run_background_sync(paths: SyncPaths, cfg: dict[str, Any]) -> tuple[boo
     return False, "gdrive-cli requires background mode switch"
 
 
-def _spawn_background_sync(paths: SyncPaths, transport: str, detail: str = "Starting background sync...") -> dict[str, Any]:
+def _spawn_background_sync(
+    paths: SyncPaths,
+    transport: str,
+    detail: str = "Starting background sync...",
+    direction: str = "both",
+    modules: list[str] | None = None,
+    compact: bool = False,
+) -> dict[str, Any]:
     update_progress(
         paths,
         running=True,
@@ -132,7 +139,13 @@ def _spawn_background_sync(paths: SyncPaths, transport: str, detail: str = "Star
         str(paths.plugin_data_dir),
         "--transport",
         transport,
+        "--direction",
+        direction if direction in ("both", "pull", "push") else "both",
     ]
+    if modules:
+        cmd.extend(["--modules", ",".join(str(m) for m in modules if m)])
+    if compact:
+        cmd.append("--compact")
     proc = subprocess.Popen(cmd, **popen_kwargs)
     return update_progress(paths, pid=proc.pid)
 
@@ -184,6 +197,7 @@ def dispatch(action: str, args: dict[str, Any], paths: SyncPaths | None = None) 
     if action == "configure":
         for key in (
             "syncEnabled",
+            "autoSyncEnabled",
             "transport",
             "driveFolderPath",
             "gitRepoUrl",
@@ -365,6 +379,8 @@ def dispatch(action: str, args: dict[str, Any], paths: SyncPaths | None = None) 
     if action == "auto_sync_tick":
         if not cfg.get("syncEnabled"):
             return {"ok": True, "triggered": False, "reason": "disabled"}
+        if not cfg.get("autoSyncEnabled", True):
+            return {"ok": True, "triggered": False, "reason": "auto_sync_disabled"}
         can_bg, bg_transport = _can_run_background_sync(paths, cfg)
         if not can_bg:
             return {"ok": True, "triggered": False, "reason": "not_background_transport"}
@@ -378,11 +394,21 @@ def dispatch(action: str, args: dict[str, Any], paths: SyncPaths | None = None) 
         local_dirty = _has_fast_local_changes(paths, cfg)
         if not pull_due and not local_dirty:
             return {"ok": True, "triggered": False, "reason": "up_to_date"}
+        if bg_transport == "git-repo" and not local_dirty:
+            rem_changed, _ = has_remote_git_changes(paths, cfg)
+            if not rem_changed:
+                return {"ok": True, "triggered": False, "reason": "remote_unchanged"}
         prog = _spawn_background_sync(paths, bg_transport, detail="Auto-syncing in background...")
         return {"ok": True, "triggered": True, "mode": bg_transport, "progress": prog}
 
     if action == "sync_now":
         transport = cfg.get("transport", "gdrive-cli")
+        direction = str(args.get("direction") or "both")
+        if direction not in ("both", "pull", "push"):
+            direction = "both"
+        raw_mods = args.get("modules")
+        target_modules = [str(x).strip() for x in raw_mods if str(x).strip()] if isinstance(raw_mods, list) and raw_mods else None
+        compact = bool(args.get("compact", False))
         cur_prog = read_progress(paths)
         if cur_prog.get("running"):
             return {
@@ -396,15 +422,24 @@ def dispatch(action: str, args: dict[str, Any], paths: SyncPaths | None = None) 
             can_bg, err_or_mode = _can_run_background_sync(paths, cfg)
             if not can_bg:
                 return {"ok": False, "error": err_or_mode}
-            prog = _spawn_background_sync(paths, err_or_mode)
+            detail_msg = (
+                f"Running {direction} sync ({', '.join(target_modules)})..."
+                if target_modules
+                else f"Starting background {direction} sync..."
+            )
+            prog = _spawn_background_sync(paths, err_or_mode, detail=detail_msg, direction=direction, modules=target_modules, compact=compact)
             return {
                 "ok": True,
                 "started": True,
                 "mode": err_or_mode,
+                "direction": direction,
+                "modules": target_modules,
                 "progress": prog,
             }
 
-        prompt = "请使用 agy-sync 技能立即与 Google Drive 执行一次完整双向同步（先拉取并应用更新、自动安装缺失依赖，再推送本机最新变更）。"
+        mod_desc = f"（仅模块: {', '.join(target_modules)}）" if target_modules else ""
+        dir_desc = "仅拉取并应用远端更新" if direction == "pull" else ("仅打包并推送本机变更" if direction == "push" else "执行一次完整双向同步（先拉取并应用更新、自动安装缺失依赖，再推送本机最新变更）")
+        prompt = f"请使用 agy-sync 技能立即与 Google Drive {dir_desc}{mod_desc}。"
         return {
             "ok": True,
             "requiresBackgroundMode": True,

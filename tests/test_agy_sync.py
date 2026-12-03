@@ -1093,12 +1093,13 @@ class TestAgySync(unittest.TestCase):
             self.assertTrue(res_a["ok"])
 
             mirror_a = git_mirror_dir(win_paths) / "AntigravitySync"
-            # Checked conversations MUST be backfilled; excluded project MUST NOT be exported
+            # Checked conversations MUST be backfilled in unpacked layout; excluded project MUST NOT be exported
             idx_a = json.loads((mirror_a / "conversations-index.json").read_text(encoding="utf-8"))
             self.assertEqual(set(idx_a["conversations"].keys()), {cid_a_global, cid_a_proj})
-            self.assertTrue((mirror_a / "conversations" / "_global" / f"{cid_a_global}.tar.gz").exists())
-            proj_hash = idx_a["conversations"][cid_a_proj]["archiveRel"]
-            self.assertTrue((mirror_a / proj_hash).exists())
+            self.assertTrue((mirror_a / "conversations" / "_global" / cid_a_global / "conv-meta.json").exists())
+            self.assertTrue((mirror_a / "conversations" / "_global" / cid_a_global / "conversation.db.gz").exists())
+            proj_dir_rel = idx_a["conversations"][cid_a_proj]["dirRel"]
+            self.assertTrue((mirror_a / proj_dir_rel / "conv-meta.json").exists())
             self.assertNotIn(cid_a_excl, idx_a["conversations"])
 
             # Device B has 1 distinct global conversation, 0 local memory files, and NO local copy of proj-keep
@@ -1129,19 +1130,20 @@ class TestAgySync(unittest.TestCase):
             self.assertEqual(set(idx_b["conversations"].keys()), {cid_a_global, cid_a_proj, cid_b_global})
 
             # Verify memories preservation when a device with 0 local memory files runs prepare_push
+            self.assertTrue((mirror_b / "tree" / "mempalace" / "notes.txt").exists())
             mem_only_paths = SyncPaths.discover(home_dir=root / "mem_empty")
             mem_empty_cfg = load_sync_config(mem_only_paths)
             mem_empty_cfg.update({
                 "syncEnabled": True,
                 "deviceId": "pc-empty",
-                "transport": "gdrive-cli",
+                "transport": "git-repo",
+                "gitRepoUrl": str(bare_remote),
+                "gitBranch": "main",
             })
             save_sync_config(mem_only_paths, mem_empty_cfg)
-            mem_only_paths.staging_pull_dir.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(mirror_b / "memories-bundle.tar.gz", mem_only_paths.staging_pull_dir / "memories-bundle.tar.gz")
-            prepare_push(mem_only_paths, mem_empty_cfg)
-            with tarfile.open(mem_only_paths.staging_push_dir / "memories-bundle.tar.gz", "r:gz") as tf:
-                self.assertIn("files/mempalace/notes.txt", tf.getnames())
+            res_empty = run_git_repo_sync(mem_only_paths, load_sync_config(mem_only_paths), direction="push", target_modules=["memories"])
+            self.assertTrue(res_empty["ok"])
+            self.assertTrue((git_mirror_dir(mem_only_paths) / "AntigravitySync" / "tree" / "mempalace" / "notes.txt").exists())
 
     def test_projects_view_deduplicates_manual_binding_and_git_subrepo(self) -> None:
         from agy_sync.project_matcher import build_projects_view
@@ -1447,6 +1449,130 @@ class TestAgySync(unittest.TestCase):
             p_new.mkdir(parents=True)
             (p_new / "plugin.json").write_text("{}", encoding="utf-8")
             self.assertTrue(_has_fast_local_changes(hook_paths, hcfg))
+
+    def test_v170_zero_loss_conv_auto_sync_toggle_directional_and_compact(self) -> None:
+        import shutil
+        import sqlite3
+        from agy_sync.config_store import SyncPaths, load_sync_config, save_sync_config
+        from agy_sync.git_transport import has_remote_git_changes, run_git_repo_sync
+        from panel_bridge import dispatch as panel_dispatch
+        from session_start_hook import evaluate_session_start
+
+        if not shutil.which("git"):
+            self.skipTest("git not available")
+
+        def _mk_conv(db_path: Path, tag: str) -> None:
+            db_path.parent.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(str(db_path))
+            conn.execute("CREATE TABLE t (k TEXT)")
+            conn.execute("INSERT INTO t VALUES (?)", (tag,))
+            conn.commit()
+            conn.close()
+
+        def _mk_summaries(db_path: Path, rows: list[tuple[str, str, str, str, int, str]]) -> None:
+            db_path.parent.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(str(db_path))
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS conversation_summaries ("
+                "conversation_id TEXT PRIMARY KEY, title TEXT, project_id TEXT, workspace_uris TEXT, "
+                "step_count INTEGER, last_modified_time TEXT, parent_conversation_id TEXT, raw_summary BLOB)"
+            )
+            for cid_r, title, pid, ws, steps, mtime in rows:
+                conn.execute(
+                    "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, '', ?)",
+                    (cid_r, title, pid, ws, steps, mtime, b""),
+                )
+            conn.commit()
+            conn.close()
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bare_remote = root / "remote.git"
+            subprocess.run(["git", "init", "--bare", str(bare_remote)], check=True, capture_output=True)
+
+            dev_a = SyncPaths.discover(home_dir=root / "dev_a")
+            dev_b = SyncPaths.discover(home_dir=root / "dev_b")
+
+            # Seed Device A with a conversation containing brain/.system_generated/ and brain/scratch/
+            cid = "99999999-1111-2222-3333-444444444444"
+            _mk_conv(dev_a.conversations_dir / f"{cid}.db", "zero-loss")
+            _mk_summaries(
+                dev_a.conversation_summaries_db,
+                [(cid, "Zero Loss Conv", "outside-of-project", "", 7, "2026-12-03T08:00:00Z")],
+            )
+            brain_cid = dev_a.brain_dir / cid
+            (brain_cid / ".system_generated" / "logs").mkdir(parents=True, exist_ok=True)
+            (brain_cid / ".system_generated" / "logs" / "transcript.jsonl").write_text('{"turn":1}\n', encoding="utf-8")
+            (brain_cid / "scratch").mkdir(parents=True, exist_ok=True)
+            (brain_cid / "scratch" / "helper.py").write_text("print('ok')\n", encoding="utf-8")
+            (dev_a.home_dir / ".mempalace").mkdir(parents=True, exist_ok=True)
+            (dev_a.home_dir / ".mempalace" / "mem.txt").write_text("mem-a", encoding="utf-8")
+            (dev_a.config_dir / "rules").mkdir(parents=True, exist_ok=True)
+            (dev_a.config_dir / "rules" / "r1.md").write_text("# Rule 1\n", encoding="utf-8")
+
+            cfg_a = load_sync_config(dev_a)
+            cfg_a.update({
+                "syncEnabled": True,
+                "autoSyncEnabled": True,
+                "deviceId": "dev-a",
+                "transport": "git-repo",
+                "gitRepoUrl": str(bare_remote),
+                "gitBranch": "main",
+            })
+            save_sync_config(dev_a, cfg_a)
+            res_a = run_git_repo_sync(dev_a, load_sync_config(dev_a))
+            self.assertTrue(res_a["ok"])
+
+            # Verify has_remote_git_changes is False right after sync on Dev A
+            cfg_a_after = load_sync_config(dev_a)
+            self.assertTrue(bool(cfg_a_after.get("lastRemoteCommit")))
+            self.assertFalse(has_remote_git_changes(dev_a, cfg_a_after)[0])
+
+            # Device B has autoSyncEnabled=False -> SessionStart & auto_sync_tick must skip
+            _mk_summaries(dev_b.conversation_summaries_db, [])
+            cfg_b = load_sync_config(dev_b)
+            cfg_b.update({
+                "syncEnabled": True,
+                "autoSyncEnabled": False,
+                "deviceId": "dev-b",
+                "transport": "git-repo",
+                "gitRepoUrl": str(bare_remote),
+                "gitBranch": "main",
+            })
+            save_sync_config(dev_b, cfg_b)
+            self.assertTrue(has_remote_git_changes(dev_b, cfg_b)[0])
+            hook_out = evaluate_session_start(dev_b)
+            self.assertEqual(hook_out, {})
+            tick_out = panel_dispatch("auto_sync_tick", {}, paths=dev_b)
+            self.assertFalse(tick_out.get("triggered"))
+            self.assertEqual(tick_out.get("reason"), "auto_sync_disabled")
+
+            # Scoped pull of ONLY memories module on Device B -> pulls mem.txt, skips rules/conversations
+            pull_mem = run_git_repo_sync(dev_b, load_sync_config(dev_b), direction="pull", target_modules=["memories"])
+            self.assertTrue(pull_mem["ok"])
+            self.assertEqual((dev_b.home_dir / ".mempalace" / "mem.txt").read_text(encoding="utf-8"), "mem-a")
+            self.assertFalse((dev_b.config_dir / "rules" / "r1.md").exists())
+            self.assertFalse((dev_b.conversations_dir / f"{cid}.db").exists())
+
+            # Full pull on Device B -> imports conversation + brain/.system_generated/ + brain/scratch/
+            pull_all = run_git_repo_sync(dev_b, load_sync_config(dev_b), direction="pull")
+            self.assertTrue(pull_all["ok"])
+            self.assertTrue((dev_b.conversations_dir / f"{cid}.db").exists())
+            self.assertEqual((dev_b.brain_dir / cid / ".system_generated" / "logs" / "transcript.jsonl").read_text(encoding="utf-8"), '{"turn":1}\n')
+            self.assertEqual((dev_b.brain_dir / cid / "scratch" / "helper.py").read_text(encoding="utf-8"), "print('ok')\n")
+
+            # Compact history on Device A -> remote bare repo ends up with 1 squashed commit
+            (dev_a.config_dir / "rules" / "r2.md").write_text("# Rule 2\n", encoding="utf-8")
+            run_git_repo_sync(dev_a, load_sync_config(dev_a), direction="push", target_modules=["config"])
+            res_compact = run_git_repo_sync(dev_a, load_sync_config(dev_a), direction="both", compact=True)
+            self.assertTrue(res_compact["ok"])
+            cnt = subprocess.run(
+                ["git", "--git-dir", str(bare_remote), "rev-list", "--count", "refs/heads/main"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            self.assertEqual(cnt, "1")
 
 
 if __name__ == "__main__":

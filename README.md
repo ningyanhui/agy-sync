@@ -19,10 +19,11 @@
 ## Key Features
 
 - **3 Sync Transport Modes**:
-  - **Private Git Repo (`git-repo`, Recommended)**: Sync via your own private GitHub/GitLab/Gitee repo (with 1-click `gh` creation) — **zero Drive Desktop install, zero OAuth, zero chats**, pure background execution with live 5-stage progress bar.
+  - **Private Git Repo (`git-repo`, Recommended)**: Sync via your own private GitHub/GitLab/Gitee repo (with 1-click `gh` creation) — **zero Drive Desktop install, zero OAuth, zero chats**, unpacked incremental file-level commits, `--depth 1` shallow fetch, `git ls-remote` zero-traffic check, and orphan history compaction.
   - **Local Drive Folder (`drive-folder`)**: Direct sync via Google Drive for Desktop — **zero OAuth setup**, pure background execution with live 5-stage progress bar and silent auto-sync.
   - **Official `gdrive` plugin (`gdrive-cli`)**: Zero OAuth setup inside Antigravity conversations.
-- **4-Tab Visual Control Center** (with Light/Dark theme adaptation & live `中 / EN` toggle):
+- **Scheduled Auto-Check Toggle & Per-Module Pull/Push**: Turn off background polling anytime for zero idle traffic, and trigger **Pull** or **Push** independently for any individual module or tab.
+- **5-Tab Bento Visual Control Center** (with Light/Dark theme adaptation, collapsible per-tab Usage Guides, & live `中 / EN` toggle):
   1. **Overview**: Master sync switch, **Sync Now** button, transport settings, and 6 module toggles.
   2. **Skills & Plugins**: Auto-separated **Plugins**, **Rules**, and **Skills** cards with per-item & batch switches (`Synced` vs `Local Only`), plus pending remote deletion confirmations.
   3. **Projects**: Discovers Git repositories (including nested sub-repos), shows remote-only repos on other devices, binds non-Git folders across OSes, and lets you exclude individual projects.

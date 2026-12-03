@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import io
 import json
@@ -16,6 +17,8 @@ from typing import Any
 from .paths import SyncPaths, file_uri_to_path, is_safe_tar_member, normalize_compare_path, path_to_file_uri, safe_join
 from .project_matcher import inspect_local_project
 from .secrets_filter import is_excluded
+
+MAX_SINGLE_GIT_FILE_BYTES = 95 * 1024 * 1024
 
 
 def _parse_ws_uris(raw: str) -> list[str]:
@@ -353,6 +356,142 @@ def export_eligible_conversations(
     }
 
 
+def _copy_if_changed(src: Path, dst: Path) -> bool:
+    if dst.exists() and dst.is_file():
+        st_s = src.stat()
+        st_d = dst.stat()
+        if st_s.st_size == st_d.st_size and int(st_s.st_mtime) == int(st_d.st_mtime):
+            return False
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src, dst)
+    return True
+
+
+def export_conversations_unpacked(
+    paths: SyncPaths,
+    sync_config: dict[str, Any],
+    conv_root_dir: Path,
+    include_global: bool = True,
+    include_projects: bool = True,
+    force_export: bool = False,
+    max_single_file_bytes: int = MAX_SINGLE_GIT_FILE_BYTES,
+) -> dict[str, Any]:
+    """Export changed conversations as unpacked directories (preserving 100% of brain/ incl. .system_generated & scratch)."""
+    conv_root_dir.mkdir(parents=True, exist_ok=True)
+    convs = list_local_conversations(paths, sync_config)
+    user_ignores = sync_config.get("ignorePatterns") or []
+    excluded_projects = set(str(x) for x in (sync_config.get("excludedProjects") or []))
+    prev_hashes: dict[str, str] = sync_config.get("lastSyncedHashes") or {}
+
+    index_entries: dict[str, Any] = {}
+    exported_dirs: list[dict[str, str]] = []
+    skipped_oversized: list[dict[str, Any]] = []
+
+    for item in convs:
+        cid = item["conversationId"]
+        canon_pid = item["canonicalProjectId"]
+        if canon_pid == "_global" and not include_global:
+            continue
+        if canon_pid != "_global":
+            if not include_projects or canon_pid in excluded_projects:
+                continue
+
+        conv_db = paths.conversations_dir / f"{cid}.db"
+        if not conv_db.exists():
+            continue
+
+        safe_pid = hashlib.sha1(canon_pid.encode("utf-8")).hexdigest()[:12] if canon_pid != "_global" else "_global"
+        dir_rel = f"conversations/{safe_pid}/{cid}"
+        conv_dir = conv_root_dir / safe_pid / cid
+        legacy_tar = conv_root_dir / safe_pid / f"{cid}.tar.gz"
+        if legacy_tar.exists():
+            legacy_tar.unlink(missing_ok=True)
+
+        fingerprint_src = f"{item['stepCount']}|{item['lastModifiedTime']}|{canon_pid}"
+        conv_fp = hashlib.sha256(fingerprint_src.encode("utf-8")).hexdigest()
+
+        index_entries[cid] = {
+            "conversationId": cid,
+            "canonicalProjectId": canon_pid,
+            "title": item["title"],
+            "stepCount": item["stepCount"],
+            "lastModifiedTime": item["lastModifiedTime"],
+            "parentConversationId": item["parentConversationId"],
+            "dirRel": dir_rel,
+            "archiveRel": f"conversations/{safe_pid}/{cid}.tar.gz",
+            "fingerprint": conv_fp,
+        }
+
+        if not force_export and prev_hashes.get(f"conv:{cid}") == conv_fp and (conv_dir / "conv-meta.json").exists():
+            continue
+
+        conv_dir.mkdir(parents=True, exist_ok=True)
+        meta = {
+            "conversationId": cid,
+            "canonicalProjectId": canon_pid,
+            "fingerprint": conv_fp,
+            "row": item["row"],
+        }
+        (conv_dir / "conv-meta.json").write_text(
+            json.dumps(meta, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+
+        with tempfile.TemporaryDirectory() as tmp_db_dir:
+            raw_db = Path(tmp_db_dir) / "conversation.db"
+            _backup_sqlite_file(conv_db, raw_db)
+            gz_dst = conv_dir / "conversation.db.gz"
+            gz_tmp = conv_dir / "conversation.db.gz.tmp"
+            with open(raw_db, "rb") as src_f, gzip.open(gz_tmp, "wb", compresslevel=6) as gz_f:
+                shutil.copyfileobj(src_f, gz_f)
+            if gz_tmp.stat().st_size > max_single_file_bytes:
+                gz_tmp.unlink(missing_ok=True)
+                skipped_oversized.append({"conversationId": cid, "file": "conversation.db.gz", "sizeBytes": raw_db.stat().st_size})
+            else:
+                os.replace(gz_tmp, gz_dst)
+            (conv_dir / "conversation.db").unlink(missing_ok=True)
+
+        brain_src = paths.brain_dir / cid
+        brain_dst_root = conv_dir / "brain"
+        seen_rel: set[str] = set()
+        if brain_src.exists() and brain_src.is_dir():
+            for f in sorted(brain_src.rglob("*")):
+                if not f.is_file():
+                    continue
+                rel_f = f.relative_to(brain_src).as_posix()
+                excluded, _ = is_excluded(f"antigravity/brain/{cid}/{rel_f}", user_ignores)
+                if excluded:
+                    continue
+                if f.stat().st_size > max_single_file_bytes:
+                    skipped_oversized.append({"conversationId": cid, "file": f"brain/{rel_f}", "sizeBytes": f.stat().st_size})
+                    continue
+                seen_rel.add(rel_f)
+                _copy_if_changed(f, brain_dst_root / rel_f)
+
+        if brain_dst_root.exists():
+            for old_f in list(brain_dst_root.rglob("*")):
+                if old_f.is_file():
+                    rel_old = old_f.relative_to(brain_dst_root).as_posix()
+                    if rel_old not in seen_rel:
+                        old_f.unlink(missing_ok=True)
+
+        ann_src = paths.annotations_dir / f"{cid}.pbtxt"
+        ann_dst = conv_dir / "annotation.pbtxt"
+        if ann_src.exists() and ann_src.is_file():
+            _copy_if_changed(ann_src, ann_dst)
+        elif ann_dst.exists():
+            ann_dst.unlink(missing_ok=True)
+
+        exported_dirs.append({"conversationId": cid, "dirRel": dir_rel, "fingerprint": conv_fp})
+
+    return {
+        "schemaVersion": 2,
+        "conversations": index_entries,
+        "exported": exported_dirs,
+        "skippedOversized": skipped_oversized,
+    }
+
+
 def _upsert_summary_row(db_path: Path, row: dict[str, Any], target_workspace_uris: str) -> None:
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(db_path), timeout=10.0)
@@ -393,6 +532,158 @@ def _upsert_summary_row(db_path: Path, row: dict[str, Any], target_workspace_uri
         conn.close()
 
 
+def import_conversation_dir(
+    paths: SyncPaths,
+    sync_config: dict[str, Any],
+    src_dir: Path,
+    local_projects: dict[str, dict[str, Any]],
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Import a single unpacked conversation directory (with conversation.db or conversation.db.gz)."""
+    meta_file = src_dir / "conv-meta.json"
+    if not meta_file.exists():
+        return {"conversationId": src_dir.name, "action": "skipped_missing_meta"}
+    meta = json.loads(meta_file.read_text(encoding="utf-8"))
+
+    cid = meta["conversationId"]
+    canon_pid = meta["canonicalProjectId"]
+    row = meta["row"]
+    remote_steps = int(row.get("step_count") or 0)
+    remote_mtime = str(row.get("last_modified_time") or "")
+
+    if canon_pid == "_global":
+        if not (sync_config.get("modules") or {}).get("globalConversations", True):
+            return {"conversationId": cid, "action": "skipped_global_disabled", "canonicalProjectId": canon_pid}
+        target_ws_uris = ""
+        local_proj_path = ""
+    else:
+        if not (sync_config.get("modules") or {}).get("conversations", True):
+            return {"conversationId": cid, "action": "skipped_project_convs_disabled", "canonicalProjectId": canon_pid}
+        excluded_projects = set(str(x) for x in (sync_config.get("excludedProjects") or []))
+        if canon_pid in excluded_projects:
+            return {"conversationId": cid, "action": "skipped_project_excluded", "canonicalProjectId": canon_pid}
+        if canon_pid not in local_projects:
+            return {"conversationId": cid, "action": "skipped_project_not_local", "canonicalProjectId": canon_pid}
+        local_proj_path = local_projects[canon_pid]["localPath"]
+        target_ws_uris = json.dumps([path_to_file_uri(local_proj_path, sync_config.get("os"))])
+
+    existing_ws_uris = ""
+    if paths.conversation_summaries_db.exists():
+        conn = sqlite3.connect(f"file:{paths.conversation_summaries_db}?mode=ro", uri=True)
+        try:
+            existing = conn.execute(
+                "SELECT step_count, last_modified_time, workspace_uris FROM conversation_summaries WHERE conversation_id = ?",
+                (cid,),
+            ).fetchone()
+        finally:
+            conn.close()
+        if existing:
+            local_steps = int(existing[0] or 0)
+            local_mtime = str(existing[1] or "")
+            existing_ws_uris = str(existing[2] or "")
+            ws_matches = canon_pid == "_global" or existing_ws_uris == target_ws_uris
+            if local_steps == remote_steps and local_mtime >= remote_mtime and ws_matches:
+                return {"conversationId": cid, "action": "unchanged", "canonicalProjectId": canon_pid}
+            if local_steps > remote_steps and local_mtime > remote_mtime and ws_matches:
+                return {
+                    "conversationId": cid,
+                    "action": "skipped_local_newer",
+                    "canonicalProjectId": canon_pid,
+                    "localSteps": local_steps,
+                    "remoteSteps": remote_steps,
+                }
+
+    if dry_run:
+        return {
+            "conversationId": cid,
+            "action": "would_import",
+            "canonicalProjectId": canon_pid,
+            "title": row.get("title", ""),
+            "stepCount": remote_steps,
+        }
+
+    old_norm_paths: set[str] = set()
+    target_encoded = ""
+    target_colon = ""
+    if canon_pid != "_global" and local_proj_path:
+        target_encoded = path_to_file_uri(local_proj_path, sync_config.get("os"))
+        target_colon = target_encoded.replace("%3A", ":", 1).replace("%3a", ":", 1)
+        target_norm = normalize_compare_path(local_proj_path)
+        for uri in _parse_ws_uris(str(row.get("workspace_uris") or "")) + _parse_ws_uris(existing_ws_uris):
+            dec = file_uri_to_path(uri)
+            if dec:
+                norm_dec = normalize_compare_path(dec)
+                if norm_dec and norm_dec != target_norm:
+                    old_norm_paths.add(norm_dec)
+
+    raw_db_src = src_dir / "conversation.db"
+    gz_db_src = src_dir / "conversation.db.gz"
+    if not raw_db_src.exists() and not gz_db_src.exists():
+        return {"conversationId": cid, "action": "skipped_missing_db", "canonicalProjectId": canon_pid}
+
+    paths.conversations_dir.mkdir(parents=True, exist_ok=True)
+    conv_dst = paths.conversations_dir / f"{cid}.db"
+    tmp_db = conv_dst.with_name(f"{cid}.db.agy-sync.tmp")
+    if gz_db_src.exists():
+        with gzip.open(gz_db_src, "rb") as src_f, open(tmp_db, "wb") as dst_f:
+            shutil.copyfileobj(src_f, dst_f)
+    else:
+        shutil.copy2(raw_db_src, tmp_db)
+
+    if old_norm_paths:
+        _rewrite_conv_db_metadata_uris(tmp_db, old_norm_paths, target_encoded, target_colon)
+    try:
+        os.replace(tmp_db, conv_dst)
+    except OSError:
+        tmp_db.unlink(missing_ok=True)
+        return {"conversationId": cid, "action": "skipped_locked", "canonicalProjectId": canon_pid}
+
+    for wal_ext in (".db-wal", ".db-shm"):
+        wal_file = paths.conversations_dir / f"{cid}{wal_ext}"
+        if wal_file.exists():
+            try:
+                wal_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    brain_src = src_dir / "brain"
+    if brain_src.exists() and brain_src.is_dir():
+        for bf in brain_src.rglob("*"):
+            if not bf.is_file():
+                continue
+            rel = bf.relative_to(brain_src).as_posix()
+            dst = safe_join(paths.brain_dir / cid, rel)
+            if dst is None:
+                continue
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(bf, dst)
+
+    ann_src = src_dir / "annotation.pbtxt"
+    if ann_src.exists() and ann_src.is_file():
+        paths.annotations_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ann_src, paths.annotations_dir / f"{cid}.pbtxt")
+
+    row_to_store = dict(row)
+    raw_hex = str(row_to_store.get("raw_summary_hex") or "")
+    if raw_hex and old_norm_paths:
+        try:
+            rewritten_raw = _rewrite_protobuf_uris(
+                bytes.fromhex(raw_hex), old_norm_paths, target_encoded, target_colon
+            )
+            row_to_store["raw_summary_hex"] = rewritten_raw.hex()
+        except ValueError:
+            pass
+
+    _upsert_summary_row(paths.conversation_summaries_db, row_to_store, target_ws_uris)
+    return {
+        "conversationId": cid,
+        "action": "imported",
+        "canonicalProjectId": canon_pid,
+        "title": row.get("title", ""),
+        "stepCount": remote_steps,
+    }
+
+
 def import_conversation_archive(
     paths: SyncPaths,
     sync_config: dict[str, Any],
@@ -401,138 +692,15 @@ def import_conversation_archive(
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Import a single conversation .tar.gz if its project exists locally (or is _global)."""
-    with tarfile.open(archive_path, "r:gz") as tar:
-        meta_member = tar.getmember("conv-meta.json")
-        meta = json.loads(tar.extractfile(meta_member).read().decode("utf-8"))
-
-        cid = meta["conversationId"]
-        canon_pid = meta["canonicalProjectId"]
-        row = meta["row"]
-        remote_steps = int(row.get("step_count") or 0)
-        remote_mtime = str(row.get("last_modified_time") or "")
-
-        if canon_pid == "_global":
-            if not (sync_config.get("modules") or {}).get("globalConversations", True):
-                return {"conversationId": cid, "action": "skipped_global_disabled", "canonicalProjectId": canon_pid}
-            target_ws_uris = ""
-            local_proj_path = ""
-        else:
-            if not (sync_config.get("modules") or {}).get("conversations", True):
-                return {"conversationId": cid, "action": "skipped_project_convs_disabled", "canonicalProjectId": canon_pid}
-            excluded_projects = set(str(x) for x in (sync_config.get("excludedProjects") or []))
-            if canon_pid in excluded_projects:
-                return {"conversationId": cid, "action": "skipped_project_excluded", "canonicalProjectId": canon_pid}
-            if canon_pid not in local_projects:
-                return {"conversationId": cid, "action": "skipped_project_not_local", "canonicalProjectId": canon_pid}
-            local_proj_path = local_projects[canon_pid]["localPath"]
-            target_ws_uris = json.dumps([path_to_file_uri(local_proj_path, sync_config.get("os"))])
-
-        # Check existing local conversation state
-        existing_ws_uris = ""
-        if paths.conversation_summaries_db.exists():
-            conn = sqlite3.connect(f"file:{paths.conversation_summaries_db}?mode=ro", uri=True)
-            try:
-                existing = conn.execute(
-                    "SELECT step_count, last_modified_time, workspace_uris FROM conversation_summaries WHERE conversation_id = ?",
-                    (cid,),
-                ).fetchone()
-            finally:
-                conn.close()
-            if existing:
-                local_steps = int(existing[0] or 0)
-                local_mtime = str(existing[1] or "")
-                existing_ws_uris = str(existing[2] or "")
-                ws_matches = canon_pid == "_global" or existing_ws_uris == target_ws_uris
-                if local_steps == remote_steps and local_mtime >= remote_mtime and ws_matches:
-                    return {"conversationId": cid, "action": "unchanged", "canonicalProjectId": canon_pid}
-                if local_steps > remote_steps and local_mtime > remote_mtime and ws_matches:
-                    return {
-                        "conversationId": cid,
-                        "action": "skipped_local_newer",
-                        "canonicalProjectId": canon_pid,
-                        "localSteps": local_steps,
-                        "remoteSteps": remote_steps,
-                    }
-
-        if dry_run:
-            return {
-                "conversationId": cid,
-                "action": "would_import",
-                "canonicalProjectId": canon_pid,
-                "title": row.get("title", ""),
-                "stepCount": remote_steps,
-            }
-
-        old_norm_paths: set[str] = set()
-        target_encoded = ""
-        target_colon = ""
-        if canon_pid != "_global" and local_proj_path:
-            target_encoded = path_to_file_uri(local_proj_path, sync_config.get("os"))
-            target_colon = target_encoded.replace("%3A", ":", 1).replace("%3a", ":", 1)
-            target_norm = normalize_compare_path(local_proj_path)
-            for uri in _parse_ws_uris(str(row.get("workspace_uris") or "")) + _parse_ws_uris(existing_ws_uris):
-                dec = file_uri_to_path(uri)
-                if dec:
-                    norm_dec = normalize_compare_path(dec)
-                    if norm_dec and norm_dec != target_norm:
-                        old_norm_paths.add(norm_dec)
-
-        # Apply files atomically (gracefully skip if conversation DB is actively locked on Windows)
-        paths.conversations_dir.mkdir(parents=True, exist_ok=True)
-        conv_dst = paths.conversations_dir / f"{cid}.db"
-        conv_member = tar.getmember("conversation.db")
-        tmp_db = conv_dst.with_name(f"{cid}.db.agy-sync.tmp")
-        with tar.extractfile(conv_member) as src_f, open(tmp_db, "wb") as dst_f:
-            shutil.copyfileobj(src_f, dst_f)
-        if old_norm_paths:
-            _rewrite_conv_db_metadata_uris(tmp_db, old_norm_paths, target_encoded, target_colon)
-        try:
-            os.replace(tmp_db, conv_dst)
-        except OSError:
-            tmp_db.unlink(missing_ok=True)
-            return {"conversationId": cid, "action": "skipped_locked", "canonicalProjectId": canon_pid}
-
-        for wal_ext in (".db-wal", ".db-shm"):
-            wal_file = paths.conversations_dir / f"{cid}{wal_ext}"
-            if wal_file.exists():
-                try:
-                    wal_file.unlink(missing_ok=True)
-                except OSError:
-                    pass
-
+    with tarfile.open(archive_path, "r:gz") as tar, tempfile.TemporaryDirectory() as tmp_dir:
+        tmp_root = Path(tmp_dir)
         for member in tar.getmembers():
-            if not is_safe_tar_member(member):
+            if not is_safe_tar_member(member) or not member.isfile():
                 continue
-            if member.name.startswith("brain/"):
-                rel = member.name[len("brain/"):]
-                dst = safe_join(paths.brain_dir / cid, rel)
-                if dst is None:
-                    continue
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                with tar.extractfile(member) as src_f, open(dst, "wb") as dst_f:
-                    shutil.copyfileobj(src_f, dst_f)
-            elif member.name == "annotation.pbtxt":
-                paths.annotations_dir.mkdir(parents=True, exist_ok=True)
-                dst = paths.annotations_dir / f"{cid}.pbtxt"
-                with tar.extractfile(member) as src_f, open(dst, "wb") as dst_f:
-                    shutil.copyfileobj(src_f, dst_f)
-
-        row_to_store = dict(row)
-        raw_hex = str(row_to_store.get("raw_summary_hex") or "")
-        if raw_hex and old_norm_paths:
-            try:
-                rewritten_raw = _rewrite_protobuf_uris(
-                    bytes.fromhex(raw_hex), old_norm_paths, target_encoded, target_colon
-                )
-                row_to_store["raw_summary_hex"] = rewritten_raw.hex()
-            except ValueError:
-                pass
-
-        _upsert_summary_row(paths.conversation_summaries_db, row_to_store, target_ws_uris)
-        return {
-            "conversationId": cid,
-            "action": "imported",
-            "canonicalProjectId": canon_pid,
-            "title": row.get("title", ""),
-            "stepCount": remote_steps,
-        }
+            dst = safe_join(tmp_root, member.name)
+            if dst is None:
+                continue
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            with tar.extractfile(member) as src_f, open(dst, "wb") as dst_f:
+                shutil.copyfileobj(src_f, dst_f)
+        return import_conversation_dir(paths, sync_config, tmp_root, local_projects, dry_run=dry_run)

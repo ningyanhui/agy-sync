@@ -50,6 +50,8 @@ def default_sync_config(os_name: str | None = None) -> dict[str, Any]:
         "gitBranch": "main",
         "gdriveAccount": "",
         "pullIntervalMinutes": 30,
+        "autoSyncEnabled": True,
+        "lastRemoteCommit": "",
         "uiLanguage": "auto",
         "modules": dict(DEFAULT_MODULES),
         "ignorePatterns": [],
@@ -101,6 +103,8 @@ def load_sync_config(paths: SyncPaths) -> dict[str, Any]:
             }
         elif k == "pendingDeviceRemovals" and isinstance(v, list):
             merged["pendingDeviceRemovals"] = sorted({str(x) for x in v if x})
+        elif k == "autoSyncEnabled":
+            merged["autoSyncEnabled"] = bool(v)
         elif k == "secrets" and isinstance(v, dict):
             sec = {"allowedFiles": [], "allowedEnvVars": [], "customFiles": []}
             for sk in sec:

@@ -65,6 +65,14 @@
     <main class="content">
       <!-- Tab 1: Overview & Switches -->
       <section id="tab-overview" class="panel active">
+        <div class="guide-card" data-guide-id="overview">
+          <div class="guide-head">
+            <div class="guide-title" data-i18n="guideOverviewTitle">使用说明 · 同步总览与手动控制</div>
+            <button class="btn xs guide-toggle-btn" type="button" data-i18n="guideToggle">收起/展开</button>
+          </div>
+          <div class="guide-body" data-i18n="guideOverviewBody">关闭下方「定时自动检查」后后台零流量消耗；需要同步时可点右上角「一键立即同步」，或在每个模块右侧单独点「拉取 / 推送」。会话同步完整保留 brain/.system_generated/ 与 brain/scratch/ 记忆。</div>
+        </div>
+
         <div class="stats-grid">
           <div class="stat-card"><div class="stat-label" data-i18n="statPendingLabel">待推送本地变更</div><div id="statPending" class="stat-val">-</div></div>
           <div class="stat-card"><div class="stat-label" data-i18n="statTrackedLabel">已跟踪配置/记忆</div><div id="statTracked" class="stat-val">-</div></div>
@@ -90,6 +98,16 @@
 
         <div id="transportCard" class="card">
           <h2 data-i18n="transportTitle">同步传输与频率</h2>
+          <div class="switch-row">
+            <div>
+              <div class="row-title" data-i18n="autoSyncLabel">定时自动检查与同步</div>
+              <div class="row-sub" data-i18n="autoSyncHint">关闭后停止周期拉取，仅在您点击「一键立即同步」或模块「拉取 / 推送」时才消耗流量。</div>
+            </div>
+            <label class="switch-wrap">
+              <input type="checkbox" id="autoSyncToggle" checked />
+              <span class="slider"></span>
+            </label>
+          </div>
           <div class="form-grid">
             <label>
               <span data-i18n="transportModeLabel">传输模式</span>
@@ -134,6 +152,14 @@
 
       <!-- Tab 2: Skills & Plugins Reconciliation -->
       <section id="tab-reconcile" class="panel">
+        <div class="guide-card" data-guide-id="reconcile">
+          <div class="guide-head">
+            <div class="guide-title" data-i18n="guideReconcileTitle">使用说明 · Skills 与插件对账</div>
+            <button class="btn xs guide-toggle-btn" type="button" data-i18n="guideToggle">收起/展开</button>
+          </div>
+          <div class="guide-body" data-i18n="guideReconcileBody">按 Plugins、Rules、Skills 分区管理；关闭开关保留「仅本机」。调整后可直接点下方「仅拉取本区 / 仅推送本区」立即同步，无需全量同步。</div>
+        </div>
+
         <div id="pendingRemoteDeletesArea"></div>
         <div id="pendingDeletionsArea"></div>
         <div id="pendingConflictsArea"></div>
@@ -146,6 +172,8 @@
             </div>
             <div class="filter-bar">
               <input type="search" id="itemSearch" data-i18n-placeholder="searchPh" placeholder="搜索名称..." />
+              <button class="btn sm" data-sync-dir="pull" data-sync-modules="config,plugins,agentsSkills" data-i18n="pullScopeBtn">拉取本页</button>
+              <button class="btn sm primary" data-sync-dir="push" data-sync-modules="config,plugins,agentsSkills" data-i18n="pushScopeBtn">推送本页</button>
             </div>
           </div>
           <div id="itemsSummary" class="summary-chips" style="margin-bottom:0;"></div>
@@ -199,13 +227,25 @@
 
       <!-- Tab 3: Projects & Conversations -->
       <section id="tab-projects" class="panel">
+        <div class="guide-card" data-guide-id="projects">
+          <div class="guide-head">
+            <div class="guide-title" data-i18n="guideProjectsTitle">使用说明 · 项目与会话同步</div>
+            <button class="btn xs guide-toggle-btn" type="button" data-i18n="guideToggle">收起/展开</button>
+          </div>
+          <div class="guide-body" data-i18n="guideProjectsBody">双端均有同一 Git 仓库或绑定同一别名时，自动增量同步历史对话与 brain/ 产物（完整保留 .system_generated 与 scratch 记忆）并自动重写跨系统路径。</div>
+        </div>
+
         <div class="card">
           <div class="card-head">
             <div>
               <h2 data-i18n="gitProjectsTitle">Git 远程仓库项目（跨系统自动匹配）</h2>
               <p class="hint" data-i18n="gitProjectsHint">按 Git Remote URL 自动匹配 Windows 与 macOS 项目；双端都有同一仓库时自动同步其历史对话。</p>
             </div>
-            <div id="gitCounts" class="summary-chips"></div>
+            <div class="btn-group">
+              <div id="gitCounts" class="summary-chips"></div>
+              <button class="btn sm" data-sync-dir="pull" data-sync-modules="conversations,globalConversations" data-i18n="pullScopeBtn">拉取对话</button>
+              <button class="btn sm primary" data-sync-dir="push" data-sync-modules="conversations,globalConversations" data-i18n="pushScopeBtn">推送对话</button>
+            </div>
           </div>
           <div class="inline-form" style="margin-bottom: 8px;">
             <input type="text" id="projectRootInput" data-i18n-placeholder="scanRootPh" placeholder="添加代码扫描根目录 (如 E:\Projects 或 ~/code)" />
@@ -229,6 +269,14 @@
 
       <!-- Tab 4: Dependencies & Snapshots -->
       <section id="tab-deps" class="panel">
+        <div class="guide-card" data-guide-id="deps">
+          <div class="guide-head">
+            <div class="guide-title" data-i18n="guideDepsTitle">使用说明 · 依赖检测与自动快照</div>
+            <button class="btn xs guide-toggle-btn" type="button" data-i18n="guideToggle">收起/展开</button>
+          </div>
+          <div class="guide-body" data-i18n="guideDepsBody">换机拉取后可一键检测并补装缺失的 npm / Python / MCP 依赖。每次拉取或删除前均会自动生成快照，支持随时一键回滚。</div>
+        </div>
+
         <div class="card">
           <div class="card-head">
             <div>
@@ -253,17 +301,29 @@
 
       <!-- Tab 5: Secrets & Environment Variables -->
       <section id="tab-secrets" class="panel">
+        <div class="guide-card" data-guide-id="secrets">
+          <div class="guide-head">
+            <div class="guide-title" data-i18n="guideSecretsTitle">使用说明 · 密钥与环境变量同步</div>
+            <button class="btn xs guide-toggle-btn" type="button" data-i18n="guideToggle">收起/展开</button>
+          </div>
+          <div class="guide-body" data-i18n="guideSecretsBody">默认关闭，仅勾选的文件和变量会同步。强烈建议设置同步口令进行端到端加密后再推送，支持单独拉取/推送密钥模块。</div>
+        </div>
+
         <div class="card">
           <div class="card-head">
             <div>
               <h2><span data-i18n="secretsTitle">API Key 与环境变量同步</span> <span id="secretsEncBadge" class="badge muted">未加密</span></h2>
               <p class="hint" data-i18n="secretsHint">默认关闭；仅显式勾选的文件与环境变量会参与同步。可设置同步口令（PBKDF2+HMAC 加密后上传，每台电脑输入一次保存在本机）。</p>
             </div>
-            <label class="switch-wrap">
-              <span class="switch-label" data-i18n="secretsEnableLabel">启用密钥同步</span>
-              <input type="checkbox" id="secretsModuleToggle" />
-              <span class="slider"></span>
-            </label>
+            <div class="btn-group" style="align-items:center;">
+              <button class="btn sm" data-sync-dir="pull" data-sync-modules="secrets" data-i18n="pullScopeBtn">拉取密钥</button>
+              <button class="btn sm primary" data-sync-dir="push" data-sync-modules="secrets" data-i18n="pushScopeBtn">推送密钥</button>
+              <label class="switch-wrap">
+                <span class="switch-label" data-i18n="secretsEnableLabel">启用密钥同步</span>
+                <input type="checkbox" id="secretsModuleToggle" />
+                <span class="slider"></span>
+              </label>
+            </div>
           </div>
           <div class="form-grid" style="margin-top:8px;">
             <label class="full">

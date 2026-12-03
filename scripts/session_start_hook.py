@@ -15,6 +15,7 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 from agy_sync.config_store import load_sync_config, utc_now_iso  # noqa: E402
+from agy_sync.git_transport import has_remote_git_changes  # noqa: E402
 from agy_sync.paths import SyncPaths  # noqa: E402
 from agy_sync.progress import read_progress, update_progress  # noqa: E402
 from agy_sync.reconcile import excluded_items_to_ignore_patterns  # noqa: E402
@@ -90,7 +91,7 @@ def _has_fast_local_changes(paths: SyncPaths, cfg: dict[str, Any]) -> bool:
 def evaluate_session_start(paths: SyncPaths | None = None) -> dict[str, Any]:
     paths = paths or SyncPaths.discover()
     cfg = load_sync_config(paths)
-    if not cfg.get("syncEnabled"):
+    if not cfg.get("syncEnabled") or not cfg.get("autoSyncEnabled", True):
         return {}
 
     interval = int(cfg.get("pullIntervalMinutes") or 30)
@@ -108,6 +109,10 @@ def evaluate_session_start(paths: SyncPaths | None = None) -> dict[str, Any]:
         transport == "drive-folder" and bool(drive_folder)
     )
     if bg_ready:
+        if transport == "git-repo" and not local_dirty:
+            rem_changed, _ = has_remote_git_changes(paths, cfg)
+            if not rem_changed:
+                return {}
         if not read_progress(paths).get("running"):
             update_progress(
                 paths,

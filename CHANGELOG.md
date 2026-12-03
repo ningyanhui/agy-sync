@@ -2,6 +2,14 @@
 
 All notable changes to `agy-sync` are documented in this file.
 
+## [1.7.0] - 2026-12-03
+
+### Added
+- **Zero-Loss Incremental `git-repo` Sync**: Stores configs, skills, rules, plugins, memories, and conversations as unpacked files (`AntigravitySync/tree/...` and `AntigravitySync/conversations/.../<cid>/`) with `--depth 1` shallow fetch, `git ls-remote` zero-traffic change detection, and `compact=True` orphan history squashing (`--force-with-lease`). Preserves **100% of `brain/.system_generated/` and `brain/scratch/`** session memories.
+- **Scheduled Auto-Sync Toggle (`autoSyncEnabled`)**: Independently disable periodic background checks & SessionStart auto-sync in the Control Panel for zero background bandwidth usage, while keeping manual sync ready anytime.
+- **Per-Module Pull / Push Controls**: Added dedicated **Pull** and **Push** buttons on every module row in Overview as well as scoped Pull/Push buttons in the Skills & Plugins, Projects, and Secrets tabs (`--direction pull|push|both --modules ...`).
+- **Bento UI Polish & Collapsible Tab Guides**: Refined dark/light Bento cards and added collapsible **Usage Guide** cards at the top of every tab.
+
 ## [1.6.0] - 2026-12-02
 
 ### Added
