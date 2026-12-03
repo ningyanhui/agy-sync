@@ -2,6 +2,12 @@
 
 All notable changes to `agy-sync` are documented in this file.
 
+## [1.8.2] - 2026-12-03
+
+### Fixed
+- **OS-Level Re-Entrant Sync Process Lock (`sync-worker.lock`)**: Added non-blocking `msvcrt.locking` / `fcntl.flock` exclusion across `sync_worker.py`, `panel_bridge.py`, and `git_transport.py` so auto-sync timers or panel clicks can never launch a second concurrent worker against the same mirror (`no changes added to commit` / `non-fast-forward`).
+- **Resilient Chunked Staging & `non-fast-forward` Auto-Rebase**: Added `_stage_paths_safely` (40-path chunks with per-path fallback) and `_push_with_rebase_recovery` (auto-fetch + rebase/merge + retry if another peer pushes mid-batch).
+
 ## [1.8.1] - 2026-12-03
 
 ### Fixed

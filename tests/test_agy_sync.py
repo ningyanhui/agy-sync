@@ -1701,6 +1701,65 @@ class TestAgySync(unittest.TestCase):
             for cid in cids:
                 self.assertTrue((dev_b.conversations_dir / f"{cid}.db").exists())
 
+    def test_v182_process_lock_and_safe_staging(self) -> None:
+        import shutil
+        from agy_sync.config_store import SyncPaths
+        from agy_sync.git_transport import _stage_paths_safely
+        from agy_sync.progress import is_sync_locked, sync_process_lock
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            paths = SyncPaths.discover(home_dir=root / "lock_home")
+
+            with sync_process_lock(paths) as acquired:
+                self.assertTrue(acquired)
+                # Re-entrant within same process
+                with sync_process_lock(paths) as inner_acq:
+                    self.assertTrue(inner_acq)
+
+                # Different OS process sees the lock held
+                probe = subprocess.run(
+                    [
+                        sys.executable,
+                        "-c",
+                        (
+                            f"import sys; sys.path.insert(0, r'{REPO_ROOT / 'scripts'}'); "
+                            f"from agy_sync.config_store import SyncPaths; "
+                            f"from agy_sync.progress import is_sync_locked; "
+                            f"p = SyncPaths.discover(home_dir=r'{paths.home_dir}'); "
+                            f"print('LOCKED=' + str(is_sync_locked(p)))"
+                        ),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=15,
+                    check=True,
+                )
+                self.assertIn("LOCKED=True", probe.stdout)
+
+            self.assertFalse(is_sync_locked(paths))
+
+            if not shutil.which("git"):
+                self.skipTest("git not available")
+
+            repo = root / "stage_repo"
+            repo.mkdir()
+            subprocess.run(["git", "init", str(repo)], check=True, capture_output=True)
+            (repo / "good.txt").write_text("hello", encoding="utf-8")
+            warnings = _stage_paths_safely(repo, ["good.txt", "does/not/exist.txt"], chunk_size=40)
+            self.assertEqual(len(warnings), 1)
+            st = subprocess.run(
+                ["git", "-C", str(repo), "status", "--porcelain"],
+                check=True,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            ).stdout
+            self.assertIn("A  good.txt", st)
+
 
 if __name__ == "__main__":
     unittest.main()

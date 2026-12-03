@@ -4,16 +4,20 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from .config_store import utc_now_iso
 from .paths import SyncPaths
 
 PROGRESS_FILENAME = "sync-progress.json"
+LOCK_FILENAME = "sync-worker.lock"
 STALE_LOCK_SECONDS = 300
+_HELD_LOCKS: set[str] = set()
 
 
 def _read_json_if_exists(path: Path, default: Any = None) -> Any:
@@ -34,6 +38,109 @@ def _atomic_write_json(path: Path, obj: Any) -> None:
 
 def progress_file_path(paths: SyncPaths) -> Path:
     return paths.plugin_data_dir / PROGRESS_FILENAME
+
+
+def lock_file_path(paths: SyncPaths) -> Path:
+    return paths.plugin_data_dir / LOCK_FILENAME
+
+
+def _try_acquire_fd_lock(fd: int) -> bool:
+    if sys.platform == "win32":
+        import msvcrt
+
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            return True
+        except OSError:
+            return False
+    else:
+        import fcntl
+
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except OSError:
+            return False
+
+
+def _release_fd_lock(fd: int) -> None:
+    if sys.platform == "win32":
+        import msvcrt
+
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        except OSError:
+            pass
+    else:
+        import fcntl
+
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+
+
+@contextmanager
+def sync_process_lock(paths: SyncPaths) -> Iterator[bool]:
+    """Re-entrant OS-level exclusive lock preventing concurrent sync_worker collisions."""
+    lock_path = lock_file_path(paths)
+    key = str(lock_path.resolve())
+    if key in _HELD_LOCKS:
+        yield True
+        return
+
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    if sys.platform == "win32" and os.fstat(fd).st_size == 0:
+        os.write(fd, b"0")
+
+    acquired = _try_acquire_fd_lock(fd)
+    if not acquired:
+        os.close(fd)
+        yield False
+        return
+
+    _HELD_LOCKS.add(key)
+    try:
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            os.ftruncate(fd, 0)
+            os.write(fd, str(os.getpid()).encode("ascii"))
+        except OSError:
+            pass
+        yield True
+    finally:
+        _HELD_LOCKS.discard(key)
+        _release_fd_lock(fd)
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def is_sync_locked(paths: SyncPaths) -> bool:
+    """Return True if another OS process currently holds the sync lock."""
+    lock_path = lock_file_path(paths)
+    key = str(lock_path.resolve())
+    if key in _HELD_LOCKS:
+        return True
+    if not lock_path.exists():
+        return False
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        if sys.platform == "win32" and os.fstat(fd).st_size == 0:
+            os.write(fd, b"0")
+        if _try_acquire_fd_lock(fd):
+            _release_fd_lock(fd)
+            return False
+        return True
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
 
 
 def _default_progress() -> dict[str, Any]:

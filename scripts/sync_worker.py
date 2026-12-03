@@ -15,10 +15,29 @@ from agy_sync.bundle_sync import apply_pull, plan_pull, prepare_push  # noqa: E4
 from agy_sync.config_store import load_sync_config, utc_now_iso  # noqa: E402
 from agy_sync.git_transport import run_git_repo_sync  # noqa: E402
 from agy_sync.paths import SyncPaths  # noqa: E402
-from agy_sync.progress import update_progress  # noqa: E402
+from agy_sync.progress import sync_process_lock, update_progress  # noqa: E402
 
 
 def run_worker(
+    paths: SyncPaths,
+    transport_override: str = "",
+    direction: str = "both",
+    modules: list[str] | None = None,
+    compact: bool = False,
+) -> int:
+    with sync_process_lock(paths) as acquired:
+        if not acquired:
+            return 0
+        return _run_worker_locked(
+            paths,
+            transport_override=transport_override,
+            direction=direction,
+            modules=modules,
+            compact=compact,
+        )
+
+
+def _run_worker_locked(
     paths: SyncPaths,
     transport_override: str = "",
     direction: str = "both",

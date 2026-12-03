@@ -43,6 +43,7 @@ from agy_sync.secrets_sync import (  # noqa: E402
     toggle_secret_file,
 )
 from agy_sync.snapshots import list_snapshots, rollback_snapshot  # noqa: E402
+from agy_sync.progress import is_sync_locked  # noqa: E402
 
 
 def _load_remote_deps_manifest(paths: SyncPaths, cfg: dict[str, Any]) -> dict[str, Any] | None:
@@ -385,7 +386,7 @@ def dispatch(action: str, args: dict[str, Any], paths: SyncPaths | None = None) 
         can_bg, bg_transport = _can_run_background_sync(paths, cfg)
         if not can_bg:
             return {"ok": True, "triggered": False, "reason": "not_background_transport"}
-        if read_progress(paths).get("running"):
+        if read_progress(paths).get("running") or is_sync_locked(paths):
             return {"ok": True, "triggered": False, "reason": "already_running"}
         from session_start_hook import _has_fast_local_changes, _minutes_since  # noqa: E402
 
@@ -411,7 +412,7 @@ def dispatch(action: str, args: dict[str, Any], paths: SyncPaths | None = None) 
         target_modules = [str(x).strip() for x in raw_mods if str(x).strip()] if isinstance(raw_mods, list) and raw_mods else None
         compact = bool(args.get("compact", False))
         cur_prog = read_progress(paths)
-        if cur_prog.get("running"):
+        if cur_prog.get("running") or is_sync_locked(paths):
             return {
                 "ok": True,
                 "alreadyRunning": True,
