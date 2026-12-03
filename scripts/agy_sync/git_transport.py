@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
+import re
 import shutil
 import subprocess
+import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -29,18 +33,23 @@ _NO_WINDOW_KWARGS: dict[str, Any] = (
 )
 
 
+GIT_PUSH_BATCH_BYTES = 35 * 1024 * 1024
+
+
 def git_mirror_dir(paths: SyncPaths) -> Path:
     return paths.plugin_data_dir / "git-sync-repo"
 
 
-def _run_git(args: list[str], cwd: Path, timeout: int = 180) -> subprocess.CompletedProcess[str]:
+def _run_git(args: list[str], cwd: Path | None, timeout: int = 180) -> subprocess.CompletedProcess[str]:
     env = dict(os.environ)
     env["GIT_TERMINAL_PROMPT"] = "0"
     return subprocess.run(
         ["git", *args],
-        cwd=str(cwd),
+        cwd=str(cwd) if cwd is not None else None,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=timeout,
         env=env,
         check=False,
@@ -48,21 +57,184 @@ def _run_git(args: list[str], cwd: Path, timeout: int = 180) -> subprocess.Compl
     )
 
 
-def get_remote_branch_oid(repo_url: str, branch: str = "main", timeout: int = 20) -> str | None:
+def _normalize_proxy_value(raw: str, default_scheme: str = "http") -> str:
+    val = str(raw or "").strip()
+    if not val:
+        return ""
+    if ";" in val or "=" in val:
+        parts: dict[str, str] = {}
+        for seg in val.split(";"):
+            if "=" in seg:
+                k, v = seg.split("=", 1)
+                parts[k.strip().lower()] = v.strip()
+        val = parts.get("https") or parts.get("http") or parts.get("socks") or ""
+        if not val:
+            return ""
+        if "socks" in parts and val == parts.get("socks") and "://" not in val:
+            default_scheme = "socks5h"
+    if "://" not in val:
+        val = f"{default_scheme}://{val}"
+    return val
+
+
+def detect_system_proxy() -> str:
+    """Detect active HTTP/HTTPS/SOCKS proxy from env or OS settings without mutating global git config."""
+    for env_key in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
+        val = os.environ.get(env_key, "").strip()
+        if val:
+            return _normalize_proxy_value(val)
+
+    if sys.platform == "win32":
+        try:
+            import winreg
+
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+            ) as key:
+                enabled, _ = winreg.QueryValueEx(key, "ProxyEnable")
+                if int(enabled) == 1:
+                    server, _ = winreg.QueryValueEx(key, "ProxyServer")
+                    norm = _normalize_proxy_value(str(server))
+                    if norm:
+                        return norm
+        except Exception:
+            pass
+    elif sys.platform == "darwin":
+        try:
+            res = subprocess.run(
+                ["scutil", "--proxy"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=5,
+                check=False,
+            )
+            if res.returncode == 0 and res.stdout:
+                kv: dict[str, str] = {}
+                for line in res.stdout.splitlines():
+                    m = re.match(r"^\s*([A-Za-z0-9_]+)\s*:\s*(.+?)\s*$", line)
+                    if m:
+                        kv[m.group(1)] = m.group(2)
+                if kv.get("HTTPSEnable") == "1" and kv.get("HTTPSProxy"):
+                    port = kv.get("HTTPSPort")
+                    return f"http://{kv['HTTPSProxy']}:{port}" if port else f"http://{kv['HTTPSProxy']}"
+                if kv.get("HTTPEnable") == "1" and kv.get("HTTPProxy"):
+                    port = kv.get("HTTPPort")
+                    return f"http://{kv['HTTPProxy']}:{port}" if port else f"http://{kv['HTTPProxy']}"
+                if kv.get("SOCKSEnable") == "1" and kv.get("SOCKSProxy"):
+                    port = kv.get("SOCKSPort")
+                    return f"socks5h://{kv['SOCKSProxy']}:{port}" if port else f"socks5h://{kv['SOCKSProxy']}"
+        except Exception:
+            pass
+    return ""
+
+
+def _resolve_effective_proxy(repo_url: str, sync_config: dict[str, Any] | None = None) -> str:
+    low_url = str(repo_url or "").strip().lower()
+    if not low_url.startswith(("http://", "https://")):
+        return ""
+    override = str((sync_config or {}).get("gitProxyUrl") or "").strip()
+    if override.lower() in ("direct", "none"):
+        return ""
+    if override:
+        return _normalize_proxy_value(override)
+    return detect_system_proxy()
+
+
+def _gh_auth_header_args(repo_url: str) -> list[str]:
+    if "github.com" not in str(repo_url or "").lower() or not shutil.which("gh"):
+        return []
+    try:
+        res = subprocess.run(
+            ["gh", "auth", "token"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+            check=False,
+            **_NO_WINDOW_KWARGS,
+        )
+        tok = res.stdout.strip() if res.returncode == 0 else ""
+        if not tok:
+            return []
+        b64 = base64.b64encode(f"x-access-token:{tok}".encode("ascii")).decode("ascii")
+        return ["-c", "credential.helper=", "-c", f"http.extraHeader=Authorization: Basic {b64}"]
+    except Exception:
+        return []
+
+
+def _run_git_network(
+    args: list[str],
+    cwd: Path | None,
+    repo_url: str,
+    sync_config: dict[str, Any] | None = None,
+    timeout: int = 180,
+    retries: int = 3,
+) -> subprocess.CompletedProcess[str]:
+    proxy = _resolve_effective_proxy(repo_url, sync_config)
+    use_openssl = False
+    use_gh_header = False
+    last_res: subprocess.CompletedProcess[str] | None = None
+
+    for attempt in range(max(1, retries)):
+        net_cfg = [
+            "-c", "http.lowSpeedLimit=1024",
+            "-c", "http.lowSpeedTime=30",
+            "-c", "http.version=HTTP/1.1",
+            "-c", "http.postBuffer=33554432",
+        ]
+        if proxy:
+            net_cfg.extend(["-c", f"http.proxy={proxy}", "-c", f"https.proxy={proxy}"])
+        if use_openssl:
+            net_cfg.extend(["-c", "http.sslBackend=openssl"])
+        if use_gh_header:
+            net_cfg.extend(_gh_auth_header_args(repo_url))
+
+        try:
+            res = _run_git([*net_cfg, *args], cwd, timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            res = subprocess.CompletedProcess(
+                args=["git", *args],
+                returncode=124,
+                stdout="",
+                stderr=f"Git network command timed out after {timeout}s: {exc}",
+            )
+        last_res = res
+        if res.returncode == 0:
+            return res
+
+        err_low = f"{res.stderr}\n{res.stdout}".lower()
+        if any(k in err_low for k in ("schannel", "ssl", "tls", "unexpected eof")):
+            use_openssl = True
+        if any(k in err_low for k in ("could not read username", "terminal prompts disabled", "sh.exe", "authentication failed")):
+            use_gh_header = True
+        if attempt + 1 < retries:
+            time.sleep(min(4, 2 * (attempt + 1)))
+
+    assert last_res is not None
+    return last_res
+
+
+def get_remote_branch_oid(
+    repo_url: str,
+    branch: str = "main",
+    timeout: int = 20,
+    sync_config: dict[str, Any] | None = None,
+) -> str | None:
     """Lightweight (~200 bytes) remote HEAD SHA check without fetching objects."""
     if not repo_url:
         return None
-    env = dict(os.environ)
-    env["GIT_TERMINAL_PROMPT"] = "0"
     try:
-        res = subprocess.run(
-            ["git", "ls-remote", repo_url, f"refs/heads/{branch}"],
-            capture_output=True,
-            text=True,
+        res = _run_git_network(
+            ["ls-remote", repo_url, f"refs/heads/{branch}"],
+            cwd=None,
+            repo_url=repo_url,
+            sync_config=sync_config,
             timeout=timeout,
-            env=env,
-            check=False,
-            **_NO_WINDOW_KWARGS,
+            retries=2,
         )
         if res.returncode == 0 and res.stdout.strip():
             return res.stdout.strip().split()[0]
@@ -77,7 +249,7 @@ def has_remote_git_changes(paths: SyncPaths, sync_config: dict[str, Any]) -> tup
     branch = str(sync_config.get("gitBranch") or "main").strip() or "main"
     if not repo_url:
         return False, ""
-    remote_oid = get_remote_branch_oid(repo_url, branch=branch)
+    remote_oid = get_remote_branch_oid(repo_url, branch=branch, sync_config=sync_config)
     if remote_oid is None:
         return True, ""
     last_oid = str(sync_config.get("lastRemoteCommit") or "").strip()
@@ -89,7 +261,12 @@ def has_remote_git_changes(paths: SyncPaths, sync_config: dict[str, Any]) -> tup
     return (remote_oid != last_oid), remote_oid
 
 
-def ensure_git_mirror(paths: SyncPaths, repo_url: str, branch: str = "main") -> tuple[Path, str]:
+def ensure_git_mirror(
+    paths: SyncPaths,
+    repo_url: str,
+    branch: str = "main",
+    sync_config: dict[str, Any] | None = None,
+) -> tuple[Path, str]:
     mirror = git_mirror_dir(paths)
     mirror.mkdir(parents=True, exist_ok=True)
     if not (mirror / ".git").exists():
@@ -108,7 +285,7 @@ def ensure_git_mirror(paths: SyncPaths, repo_url: str, branch: str = "main") -> 
     else:
         _run_git(["remote", "add", "origin", repo_url], mirror)
 
-    fetch_res = _run_git(["fetch", "--depth", "1", "origin", branch], mirror, timeout=300)
+    fetch_res = _run_git_network(["fetch", "--depth", "1", "origin", branch], mirror, repo_url, sync_config, timeout=240)
     remote_oid = ""
     if fetch_res.returncode == 0:
         _run_git(["clean", "-fd"], mirror)
@@ -120,7 +297,7 @@ def ensure_git_mirror(paths: SyncPaths, repo_url: str, branch: str = "main") -> 
         if rev.returncode == 0:
             remote_oid = rev.stdout.strip()
     else:
-        ls_res = _run_git(["ls-remote", "--heads", "origin"], mirror, timeout=30)
+        ls_res = _run_git_network(["ls-remote", "--heads", "origin"], mirror, repo_url, sync_config, timeout=30, retries=2)
         if ls_res.returncode != 0:
             err = ls_res.stderr.strip() or fetch_res.stderr.strip() or "Unable to reach Git repository."
             raise RuntimeError(f"Git remote error: {err}")
@@ -129,12 +306,63 @@ def ensure_git_mirror(paths: SyncPaths, repo_url: str, branch: str = "main") -> 
     return mirror, remote_oid
 
 
+def _dir_size_bytes(path: Path) -> int:
+    if path.is_file():
+        return path.stat().st_size
+    if not path.is_dir():
+        return 0
+    return sum(f.stat().st_size for f in path.rglob("*") if f.is_file())
+
+
+def _collect_conv_units(sync_root: Path) -> list[tuple[Path, int]]:
+    """Collect each conversation folder (<safe_pid>/<cid>) or legacy tarball with its byte size."""
+    convs_dir = sync_root / "conversations"
+    if not convs_dir.exists():
+        return []
+    units: list[tuple[Path, int]] = []
+    for proj_dir in sorted(convs_dir.iterdir(), key=lambda p: p.name):
+        if not proj_dir.is_dir():
+            if proj_dir.is_file():
+                units.append((proj_dir, proj_dir.stat().st_size))
+            continue
+        for entry in sorted(proj_dir.iterdir(), key=lambda p: p.name):
+            units.append((entry, _dir_size_bytes(entry)))
+    return units
+
+
+def _group_units_into_batches(units: list[tuple[Path, int]], batch_bytes: int) -> list[list[Path]]:
+    if not units:
+        return []
+    limit = max(1, int(batch_bytes))
+    batches: list[list[Path]] = []
+    cur: list[Path] = []
+    cur_bytes = 0
+    for path, size in units:
+        if cur and cur_bytes + size > limit:
+            batches.append(cur)
+            cur = []
+            cur_bytes = 0
+        cur.append(path)
+        cur_bytes += size
+    if cur:
+        batches.append(cur)
+    return batches
+
+
+def _checkpoint_remote_oid(paths: SyncPaths, sync_config: dict[str, Any], mirror: Path) -> None:
+    rev = _run_git(["rev-parse", "HEAD"], mirror, timeout=10)
+    if rev.returncode == 0 and rev.stdout.strip():
+        sync_config["lastRemoteCommit"] = rev.stdout.strip()
+        save_sync_config(paths, sync_config)
+
+
 def run_git_repo_sync(
     paths: SyncPaths,
     sync_config: dict[str, Any],
     direction: str = "both",
     target_modules: list[str] | None = None,
     compact: bool = False,
+    batch_bytes: int = GIT_PUSH_BATCH_BYTES,
 ) -> dict[str, Any]:
     """Run incremental two-way or directional sync against a private Git repository."""
     repo_url = str(sync_config.get("gitRepoUrl") or "").strip()
@@ -150,7 +378,7 @@ def run_git_repo_sync(
         percent=12,
         detail="Connecting to private Git repository...",
     )
-    mirror, remote_oid = ensure_git_mirror(paths, repo_url, branch=branch)
+    mirror, remote_oid = ensure_git_mirror(paths, repo_url, branch=branch, sync_config=sync_config)
     root_name = str(sync_config.get("driveRootName") or "AntigravitySync")
     sync_root = mirror / root_name
     sync_root.mkdir(parents=True, exist_ok=True)
@@ -231,51 +459,154 @@ def run_git_repo_sync(
         detail="Pushing incremental changes to private Git repository...",
     )
 
-    cnt_res = _run_git(["rev-list", "--count", "HEAD"], mirror)
-    commit_count = int(cnt_res.stdout.strip()) if cnt_res.returncode == 0 and cnt_res.stdout.strip().isdigit() else 0
-    should_compact = bool(compact or export_res.get("legacyRemoved") or commit_count > 15)
-
-    add_res = _run_git(["add", "-A"], mirror)
-    if add_res.returncode != 0:
-        raise RuntimeError(f"git add failed: {add_res.stderr.strip()}")
-
-    st_res = _run_git(["status", "--porcelain"], mirror)
+    should_compact = bool(compact or export_res.get("legacyRemoved"))
     pushed = False
     dev_id = str(sync_config.get("deviceId") or "device")
-    msg = f"sync({dev_id}): {utc_now_iso()}"
+    conv_units = _collect_conv_units(sync_root)
+    total_conv_bytes = sum(sz for _, sz in conv_units)
 
-    if should_compact:
+    if should_compact and total_conv_bytes <= batch_bytes:
+        add_res = _run_git(["add", "-A"], mirror)
+        if add_res.returncode != 0:
+            raise RuntimeError(f"git add failed: {add_res.stderr.strip()}")
         orph = _run_git(["checkout", "--orphan", "_agy_compact"], mirror)
         if orph.returncode != 0:
             raise RuntimeError(f"git orphan failed: {orph.stderr.strip()}")
         _run_git(["add", "-A"], mirror)
         cm_res = _run_git(
-            ["-c", "user.name=agy-sync", "-c", "user.email=agy-sync@local", "commit", "-m", msg],
+            ["-c", "user.name=agy-sync", "-c", "user.email=agy-sync@local", "commit", "-m", f"sync({dev_id}): {utc_now_iso()}"],
             mirror,
         )
         if cm_res.returncode != 0:
             raise RuntimeError(f"git commit failed: {cm_res.stderr.strip() or cm_res.stdout.strip()}")
         _run_git(["branch", "-M", branch], mirror)
-        push_args = ["-c", "http.postBuffer=524288000", "push"]
+        push_args = ["push"]
         if remote_oid:
             push_args.append(f"--force-with-lease=refs/heads/{branch}:{remote_oid}")
         push_args.extend(["-u", "origin", branch])
-        push_res = _run_git(push_args, mirror, timeout=300)
+        push_res = _run_git_network(push_args, mirror, repo_url, sync_config, timeout=240)
         if push_res.returncode != 0:
             raise RuntimeError(f"git push failed: {push_res.stderr.strip() or push_res.stdout.strip()}")
-        _run_git(["gc", "--prune=now"], mirror, timeout=120)
+        _checkpoint_remote_oid(paths, sync_config, mirror)
+        _run_git(["reflog", "expire", "--expire=now", "--all"], mirror, timeout=60)
+        _run_git(["gc", "--prune=now"], mirror, timeout=180)
         pushed = True
-    elif st_res.stdout.strip():
-        cm_res = _run_git(
-            ["-c", "user.name=agy-sync", "-c", "user.email=agy-sync@local", "commit", "-m", msg],
+    elif should_compact:
+        # Large repo: squash base tree + metadata first, then push conversations in ~35 MB batches
+        orph = _run_git(["checkout", "--orphan", "_agy_compact"], mirror)
+        if orph.returncode != 0:
+            raise RuntimeError(f"git orphan failed: {orph.stderr.strip()}")
+        _run_git(["rm", "-rf", "--cached", "--ignore-unmatch", "."], mirror, timeout=120)
+        add_base = _run_git(["add", "-A", "--", root_name], mirror)
+        if add_base.returncode != 0:
+            raise RuntimeError(f"git add base failed: {add_base.stderr.strip()}")
+        if (sync_root / "conversations").exists():
+            _run_git(["reset", "-q", "--", f"{root_name}/conversations"], mirror)
+        cm_base = _run_git(
+            ["-c", "user.name=agy-sync", "-c", "user.email=agy-sync@local", "commit", "-m", f"sync({dev_id}): base snapshot {utc_now_iso()}"],
             mirror,
         )
-        if cm_res.returncode != 0:
-            raise RuntimeError(f"git commit failed: {cm_res.stderr.strip() or cm_res.stdout.strip()}")
-        push_res = _run_git(["-c", "http.postBuffer=524288000", "push", "-u", "origin", branch], mirror, timeout=300)
-        if push_res.returncode != 0:
-            raise RuntimeError(f"git push failed: {push_res.stderr.strip() or push_res.stdout.strip()}")
+        if cm_base.returncode != 0:
+            raise RuntimeError(f"git commit base failed: {cm_base.stderr.strip() or cm_base.stdout.strip()}")
+        _run_git(["branch", "-M", branch], mirror)
+        push_args = ["push"]
+        if remote_oid:
+            push_args.append(f"--force-with-lease=refs/heads/{branch}:{remote_oid}")
+        push_args.extend(["-u", "origin", branch])
+        push_base = _run_git_network(push_args, mirror, repo_url, sync_config, timeout=240)
+        if push_base.returncode != 0:
+            raise RuntimeError(f"git push base failed: {push_base.stderr.strip() or push_base.stdout.strip()}")
+        _checkpoint_remote_oid(paths, sync_config, mirror)
         pushed = True
+
+        batches = _group_units_into_batches(conv_units, batch_bytes)
+        total_batches = len(batches)
+        for idx, batch in enumerate(batches, 1):
+            batch_mb = sum(_dir_size_bytes(u) for u in batch) / (1024 * 1024)
+            pct = min(97, 65 + int(30 * idx / max(1, total_batches)))
+            update_progress(
+                paths,
+                stage="upload_push",
+                percent=pct,
+                detail=f"Pushing conversations batch {idx}/{total_batches} ({batch_mb:.1f} MB)...",
+            )
+            rel_paths = [u.relative_to(mirror).as_posix() for u in batch]
+            add_b = _run_git(["add", "-A", "--", *rel_paths], mirror)
+            if add_b.returncode != 0:
+                raise RuntimeError(f"git add batch {idx} failed: {add_b.stderr.strip()}")
+            cm_b = _run_git(
+                ["-c", "user.name=agy-sync", "-c", "user.email=agy-sync@local", "commit", "-m", f"sync({dev_id}): conversations batch {idx}/{total_batches}"],
+                mirror,
+            )
+            if cm_b.returncode != 0:
+                raise RuntimeError(f"git commit batch {idx} failed: {cm_b.stderr.strip() or cm_b.stdout.strip()}")
+            push_b = _run_git_network(["push", "-u", "origin", branch], mirror, repo_url, sync_config, timeout=240)
+            if push_b.returncode != 0:
+                raise RuntimeError(f"git push batch {idx}/{total_batches} failed: {push_b.stderr.strip() or push_b.stdout.strip()}")
+            _checkpoint_remote_oid(paths, sync_config, mirror)
+
+        _run_git(["reflog", "expire", "--expire=now", "--all"], mirror, timeout=60)
+        _run_git(["gc", "--prune=now"], mirror, timeout=180)
+    else:
+        st_res = _run_git(["status", "--porcelain", "-uall"], mirror)
+        if st_res.stdout.strip():
+            conv_prefix = f"{root_name}/conversations/"
+            dirty_non_conv: list[str] = []
+            dirty_conv_units: set[Path] = set()
+            for line in st_res.stdout.splitlines():
+                if len(line) < 4:
+                    continue
+                rel_p = line[3:].strip().strip('"')
+                if " -> " in rel_p:
+                    rel_p = rel_p.split(" -> ", 1)[1].strip('"')
+                if rel_p.startswith(conv_prefix):
+                    parts = rel_p[len(conv_prefix):].split("/")
+                    if len(parts) >= 2:
+                        dirty_conv_units.add(sync_root / "conversations" / parts[0] / parts[1])
+                    elif parts and parts[0]:
+                        dirty_conv_units.add(sync_root / "conversations" / parts[0])
+                else:
+                    dirty_non_conv.append(rel_p)
+
+            if dirty_non_conv:
+                _run_git(["add", "-A", "--", *dirty_non_conv], mirror)
+                cm_res = _run_git(
+                    ["-c", "user.name=agy-sync", "-c", "user.email=agy-sync@local", "commit", "-m", f"sync({dev_id}): {utc_now_iso()}"],
+                    mirror,
+                )
+                if cm_res.returncode == 0:
+                    push_res = _run_git_network(["push", "-u", "origin", branch], mirror, repo_url, sync_config, timeout=240)
+                    if push_res.returncode != 0:
+                        raise RuntimeError(f"git push failed: {push_res.stderr.strip() or push_res.stdout.strip()}")
+                    _checkpoint_remote_oid(paths, sync_config, mirror)
+                    pushed = True
+
+            if dirty_conv_units:
+                unit_sizes = [(u, _dir_size_bytes(u)) for u in sorted(dirty_conv_units, key=lambda p: p.as_posix())]
+                batches = _group_units_into_batches(unit_sizes, batch_bytes)
+                total_batches = len(batches)
+                for idx, batch in enumerate(batches, 1):
+                    batch_mb = sum(_dir_size_bytes(u) for u in batch) / (1024 * 1024)
+                    pct = min(97, 85 + int(12 * idx / max(1, total_batches)))
+                    update_progress(
+                        paths,
+                        stage="upload_push",
+                        percent=pct,
+                        detail=f"Pushing conversations batch {idx}/{total_batches} ({batch_mb:.1f} MB)...",
+                    )
+                    rel_paths = [u.relative_to(mirror).as_posix() for u in batch]
+                    _run_git(["add", "-A", "--", *rel_paths], mirror)
+                    cm_b = _run_git(
+                        ["-c", "user.name=agy-sync", "-c", "user.email=agy-sync@local", "commit", "-m", f"sync({dev_id}): conversations batch {idx}/{total_batches}"],
+                        mirror,
+                    )
+                    if cm_b.returncode != 0:
+                        raise RuntimeError(f"git commit batch {idx} failed: {cm_b.stderr.strip() or cm_b.stdout.strip()}")
+                    push_b = _run_git_network(["push", "-u", "origin", branch], mirror, repo_url, sync_config, timeout=240)
+                    if push_b.returncode != 0:
+                        raise RuntimeError(f"git push batch {idx}/{total_batches} failed: {push_b.stderr.strip() or push_b.stdout.strip()}")
+                    _checkpoint_remote_oid(paths, sync_config, mirror)
+                    pushed = True
 
     new_rev = _run_git(["rev-parse", "HEAD"], mirror)
     if new_rev.returncode == 0 and new_rev.stdout.strip():
@@ -302,7 +633,7 @@ def create_private_github_repo(paths: SyncPaths, repo_name: str = "agy-sync-data
     if not shutil.which("gh"):
         return {"ok": False, "error": "GitHub CLI (`gh`) is not installed. Please create a private repo manually and paste its URL."}
 
-    user_res = subprocess.run(["gh", "api", "user", "--jq", ".login"], capture_output=True, text=True, timeout=15, check=False, **_NO_WINDOW_KWARGS)
+    user_res = subprocess.run(["gh", "api", "user", "--jq", ".login"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15, check=False, **_NO_WINDOW_KWARGS)
     if user_res.returncode != 0 or not user_res.stdout.strip():
         return {"ok": False, "error": "GitHub CLI (`gh`) is not signed in. Run `gh auth login` or paste your private repo URL manually."}
 
@@ -314,6 +645,8 @@ def create_private_github_repo(paths: SyncPaths, repo_name: str = "agy-sync-data
         ["gh", "repo", "view", full_name, "--json", "url,isPrivate"],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=15,
         check=False,
         **_NO_WINDOW_KWARGS,
@@ -329,6 +662,8 @@ def create_private_github_repo(paths: SyncPaths, repo_name: str = "agy-sync-data
             ["gh", "repo", "create", clean_name, "--private", "--description", "Antigravity Sync private data repository"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=25,
             check=False,
             **_NO_WINDOW_KWARGS,

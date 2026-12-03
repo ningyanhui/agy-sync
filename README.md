@@ -19,7 +19,7 @@
 ## Key Features
 
 - **3 Sync Transport Modes**:
-  - **Private Git Repo (`git-repo`, Recommended)**: Sync via your own private GitHub/GitLab/Gitee repo (with 1-click `gh` creation) — **zero Drive Desktop install, zero OAuth, zero chats**, unpacked incremental file-level commits, `--depth 1` shallow fetch, `git ls-remote` zero-traffic check, and orphan history compaction.
+  - **Private Git Repo (`git-repo`, Recommended)**: Sync via your own private GitHub/GitLab/Gitee repo (with 1-click `gh` creation) — **zero Drive Desktop install, zero OAuth, zero chats**, unpacked incremental file-level commits, `--depth 1` shallow fetch, `git ls-remote` zero-traffic check, automatic system proxy detection, chunked ~35 MB resumable conversation push, and orphan history compaction.
   - **Local Drive Folder (`drive-folder`)**: Direct sync via Google Drive for Desktop — **zero OAuth setup**, pure background execution with live 5-stage progress bar and silent auto-sync.
   - **Official `gdrive` plugin (`gdrive-cli`)**: Zero OAuth setup inside Antigravity conversations.
 - **Scheduled Auto-Check Toggle & Per-Module Pull/Push**: Turn off background polling anytime for zero idle traffic, and trigger **Pull** or **Push** independently for any individual module or tab.

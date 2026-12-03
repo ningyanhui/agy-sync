@@ -342,6 +342,8 @@ class TestAgySync(unittest.TestCase):
             input=reqs,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=15,
             check=False,
         )
@@ -1530,6 +1532,16 @@ class TestAgySync(unittest.TestCase):
 
             # Device B has autoSyncEnabled=False -> SessionStart & auto_sync_tick must skip
             _mk_summaries(dev_b.conversation_summaries_db, [])
+            dev_b.conversation_summaries_db.parent.mkdir(parents=True, exist_ok=True)
+            conn_b = sqlite3.connect(str(dev_b.conversation_summaries_db))
+            conn_b.execute(
+                "CREATE TABLE IF NOT EXISTS conversation_summaries ("
+                "conversation_id TEXT PRIMARY KEY, title TEXT, project_id TEXT, workspace_uris TEXT, "
+                "step_count INTEGER, last_modified_time TEXT, parent_conversation_id TEXT, raw_summary BLOB)"
+            )
+            conn_b.commit()
+            conn_b.close()
+
             cfg_b = load_sync_config(dev_b)
             cfg_b.update({
                 "syncEnabled": True,
@@ -1571,8 +1583,123 @@ class TestAgySync(unittest.TestCase):
                 check=True,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
             ).stdout.strip()
             self.assertEqual(cnt, "1")
+
+    def test_v180_snapshot_retention_proxy_and_chunked_push(self) -> None:
+        import shutil
+        import sqlite3
+        from agy_sync.config_store import SyncPaths, load_sync_config, save_sync_config
+        from agy_sync.git_transport import _resolve_effective_proxy, run_git_repo_sync
+        from agy_sync.snapshots import MAX_SNAPSHOTS, list_snapshots
+
+        self.assertEqual(MAX_SNAPSHOTS, 3)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            paths = SyncPaths.discover(home_dir=root / "snap_home")
+            rule = paths.config_dir / "rules" / "r.md"
+            rule.parent.mkdir(parents=True, exist_ok=True)
+            rule.write_text("v1", encoding="utf-8")
+            for idx in range(5):
+                create_snapshot(paths, f"s{idx}", [rule])
+            snaps = list_snapshots(paths)
+            self.assertEqual(len(snaps), 3)
+
+            # Proxy resolution tests (local bare path stays empty; explicit & direct overrides work)
+            self.assertEqual(_resolve_effective_proxy(str(root / "bare.git"), {"gitProxyUrl": "127.0.0.1:7897"}), "")
+            self.assertEqual(_resolve_effective_proxy("https://github.com/a/b.git", {"gitProxyUrl": "127.0.0.1:7897"}), "http://127.0.0.1:7897")
+            self.assertEqual(_resolve_effective_proxy("https://github.com/a/b.git", {"gitProxyUrl": "direct"}), "")
+
+            if not shutil.which("git"):
+                self.skipTest("git not available")
+
+            # Chunked compact push test with 3 conversations split across multiple batches
+            bare_remote = root / "chunked.git"
+            subprocess.run(["git", "init", "--bare", str(bare_remote)], check=True, capture_output=True)
+
+            dev_a = SyncPaths.discover(home_dir=root / "chunk_a")
+            dev_b = SyncPaths.discover(home_dir=root / "chunk_b")
+            (dev_a.config_dir / "rules").mkdir(parents=True, exist_ok=True)
+            (dev_a.config_dir / "rules" / "base.md").write_text("# base", encoding="utf-8")
+
+            cids = [
+                "aaaaaaaa-1111-1111-1111-111111111111",
+                "bbbbbbbb-2222-2222-2222-222222222222",
+                "cccccccc-3333-3333-3333-333333333333",
+            ]
+            dev_a.conversation_summaries_db.parent.mkdir(parents=True, exist_ok=True)
+            conn_s = sqlite3.connect(str(dev_a.conversation_summaries_db))
+            conn_s.execute(
+                "CREATE TABLE IF NOT EXISTS conversation_summaries ("
+                "conversation_id TEXT PRIMARY KEY, title TEXT, project_id TEXT, workspace_uris TEXT, "
+                "step_count INTEGER, last_modified_time TEXT, parent_conversation_id TEXT, raw_summary BLOB)"
+            )
+            for idx, cid in enumerate(cids):
+                db_p = dev_a.conversations_dir / f"{cid}.db"
+                db_p.parent.mkdir(parents=True, exist_ok=True)
+                c_conn = sqlite3.connect(str(db_p))
+                c_conn.execute("CREATE TABLE t (k TEXT)")
+                c_conn.execute("INSERT INTO t VALUES (?)", (f"payload-{idx}-" + ("x" * 2048),))
+                c_conn.commit()
+                c_conn.close()
+                conn_s.execute(
+                    "INSERT INTO conversation_summaries VALUES (?, ?, 'outside-of-project', '', 3, '2026-12-03T10:00:00Z', '', ?)",
+                    (cid, f"Conv {idx}", b""),
+                )
+            conn_s.commit()
+            conn_s.close()
+
+            cfg_a = load_sync_config(dev_a)
+            cfg_a.update({
+                "syncEnabled": True,
+                "deviceId": "chunk-a",
+                "transport": "git-repo",
+                "gitRepoUrl": str(bare_remote),
+                "gitBranch": "main",
+            })
+            save_sync_config(dev_a, cfg_a)
+            res = run_git_repo_sync(dev_a, load_sync_config(dev_a), direction="both", compact=True, batch_bytes=1200)
+            self.assertTrue(res["ok"])
+
+            cnt = int(
+                subprocess.run(
+                    ["git", "--git-dir", str(bare_remote), "rev-list", "--count", "refs/heads/main"],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                ).stdout.strip()
+            )
+            # Base commit + multiple conversation batch commits
+            self.assertGreater(cnt, 1)
+
+            dev_b.conversation_summaries_db.parent.mkdir(parents=True, exist_ok=True)
+            conn_b = sqlite3.connect(str(dev_b.conversation_summaries_db))
+            conn_b.execute(
+                "CREATE TABLE IF NOT EXISTS conversation_summaries ("
+                "conversation_id TEXT PRIMARY KEY, title TEXT, project_id TEXT, workspace_uris TEXT, "
+                "step_count INTEGER, last_modified_time TEXT, parent_conversation_id TEXT, raw_summary BLOB)"
+            )
+            conn_b.commit()
+            conn_b.close()
+
+            cfg_b = load_sync_config(dev_b)
+            cfg_b.update({
+                "syncEnabled": True,
+                "deviceId": "chunk-b",
+                "transport": "git-repo",
+                "gitRepoUrl": str(bare_remote),
+                "gitBranch": "main",
+            })
+            save_sync_config(dev_b, cfg_b)
+            pull_res = run_git_repo_sync(dev_b, load_sync_config(dev_b), direction="pull")
+            self.assertTrue(pull_res["ok"])
+            for cid in cids:
+                self.assertTrue((dev_b.conversations_dir / f"{cid}.db").exists())
 
 
 if __name__ == "__main__":

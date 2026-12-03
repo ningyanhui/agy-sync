@@ -202,6 +202,7 @@ def dispatch(action: str, args: dict[str, Any], paths: SyncPaths | None = None) 
             "driveFolderPath",
             "gitRepoUrl",
             "gitBranch",
+            "gitProxyUrl",
             "driveRootFolderId",
             "driveRootName",
             "gdriveAccount",

@@ -49,7 +49,7 @@ const I18N = {
     checkDeps: '检测依赖',
     installDeps: '自动安装缺失依赖',
     snapshotsTitle: '同步前自动快照与一键回滚',
-    snapshotsHint: '每次拉取或确认删除前自动备份，保留最近 10 份。',
+    snapshotsHint: '每次拉取或确认删除前自动备份，保留最近 3 份。',
     subtitleOn: (mode) => `多设备同步已开启 (${mode})`,
     subtitleOff: '多设备同步当前已关闭，打开右上角开关即可启用',
     modeDriveFolder: '本地 Drive 目录',
@@ -58,6 +58,8 @@ const I18N = {
     transportGitRepo: '私有 Git 仓库 (推荐 · 纯后台零会话免装盘)',
     gitRepoUrlLabel: '私有 Git 仓库地址 (GitHub / GitLab / Gitee)',
     gitBranchLabel: '同步分支',
+    gitProxyLabel: 'Git 代理地址（留空自动探测系统代理，填 direct 强制直连）',
+    gitProxyPh: '例如 http://127.0.0.1:7897 或 socks5h://127.0.0.1:7897（留空自动）',
     createGhRepoBtn: '用 gh 一键创建私有仓库',
     gitRepoHint: '两台电脑填同一个私有仓库地址即可，纯后台 0 会话同步。',
     unitItems: '项',
@@ -198,7 +200,7 @@ const I18N = {
     checkDeps: 'Check Deps',
     installDeps: 'Auto-Install Missing',
     snapshotsTitle: 'Pre-Sync Snapshots & One-Click Rollback',
-    snapshotsHint: 'Automatic backup before every pull or confirmed deletion (keeps last 10).',
+    snapshotsHint: 'Automatic backup before every pull or confirmed deletion (keeps last 3).',
     subtitleOn: (mode) => `Multi-device sync is ON (${mode})`,
     subtitleOff: 'Multi-device sync is OFF — toggle Master Sync to enable',
     modeDriveFolder: 'Local Drive Folder',
@@ -207,6 +209,8 @@ const I18N = {
     transportGitRepo: 'Private Git Repo (Recommended · Background, Zero Chats)',
     gitRepoUrlLabel: 'Private Git Repo URL (GitHub / GitLab / Gitee)',
     gitBranchLabel: 'Sync Branch',
+    gitProxyLabel: 'Git Proxy URL (blank = auto-detect system proxy, "direct" = bypass)',
+    gitProxyPh: 'e.g. http://127.0.0.1:7897 or socks5h://127.0.0.1:7897 (blank = auto)',
     createGhRepoBtn: 'Create Private GitHub Repo via gh',
     gitRepoHint: 'Use the same private repo URL on all devices for pure background sync.',
     unitItems: 'items',
@@ -492,6 +496,8 @@ function renderState(state) {
   document.getElementById('driveFolderInput').value = cfg.driveFolderPath || '';
   document.getElementById('gitRepoUrlInput').value = cfg.gitRepoUrl || '';
   document.getElementById('gitBranchInput').value = cfg.gitBranch || 'main';
+  const proxyEl = document.getElementById('gitProxyInput');
+  if (proxyEl) proxyEl.value = cfg.gitProxyUrl || '';
   document.getElementById('driveFolderRow').classList.toggle('hidden', trSelect.value !== 'drive-folder');
   document.getElementById('gitRepoPanel').classList.toggle('hidden', trSelect.value !== 'git-repo');
 
@@ -1390,6 +1396,7 @@ document.getElementById('saveTransportBtn').addEventListener('click', async () =
       driveFolderPath: document.getElementById('driveFolderInput').value.trim(),
       gitRepoUrl: document.getElementById('gitRepoUrlInput').value.trim(),
       gitBranch: document.getElementById('gitBranchInput').value.trim() || 'main',
+      gitProxyUrl: document.getElementById('gitProxyInput')?.value.trim() || '',
     });
     renderState(next);
     showToast(activeLang() === 'zh' ? '连接设置已保存' : 'Saved');

@@ -2,6 +2,19 @@
 
 All notable changes to `agy-sync` are documented in this file.
 
+## [1.8.0] - 2026-12-03
+
+### Added
+- **System Proxy Auto-Detection & Manual Override (`gitProxyUrl`)**: Automatically detects active HTTP/HTTPS/SOCKS proxies from environment variables, Windows Registry (`Internet Settings`), and macOS `scutil --proxy` without altering global `.gitconfig`, plus an optional Control Panel override (`direct` to bypass).
+- **Chunked Incremental Git Push & Checkpoint/Resume**: Splits large conversation pushes into ~35 MB batches with live progress updates, `lastRemoteCommit` checkpointing after every batch, `http.lowSpeedTime` stall detection, automatic OpenSSL TLS fallback, and `gh` auth fallback on non-interactive shells.
+- **Automated GitHub Release Workflow (`.github/workflows/release.yml`)**: Pushing `v*.*.*` tags runs the full Windows + macOS test matrix, builds clean `.tar.gz` and `.zip` release archives, and publishes GitHub Releases from `CHANGELOG.md`.
+
+### Changed
+- **Local Snapshot Retention**: Reduced `MAX_SNAPSHOTS` from `10` to `3` and automatically prunes older snapshots when listing or creating snapshots.
+
+### Fixed
+- **Windows GitHub Actions CI (`test_mcp_server_and_hook_subprocesses`)**: Added explicit `encoding="utf-8", errors="replace"` to `subprocess.run(..., text=True)` calls and `PYTHONUTF8=1` + `fail-fast: false` in CI so English Windows (`cp1252`) never fails decoding UTF-8 panel HTML.
+
 ## [1.7.1] - 2026-12-03
 
 ### Fixed

@@ -12,7 +12,7 @@ from typing import Any, Iterable
 
 from .paths import SyncPaths, safe_join
 
-MAX_SNAPSHOTS = 10
+MAX_SNAPSHOTS = 3
 
 
 def _backup_sqlite(src: Path, dst: Path) -> None:
@@ -97,6 +97,7 @@ def _prune_old_snapshots(snapshots_dir: Path, keep: int = MAX_SNAPSHOTS) -> None
 def list_snapshots(paths: SyncPaths) -> list[dict[str, Any]]:
     if not paths.snapshots_dir.exists():
         return []
+    _prune_old_snapshots(paths.snapshots_dir, keep=MAX_SNAPSHOTS)
     out: list[dict[str, Any]] = []
     for p in sorted(paths.snapshots_dir.iterdir(), key=lambda x: x.name, reverse=True):
         if not p.is_dir():

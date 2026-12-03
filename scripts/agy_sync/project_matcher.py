@@ -50,6 +50,8 @@ def get_git_remote_origin(local_path: Path) -> str:
             ["git", "-C", str(local_path), "remote", "get-url", "origin"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=3,
             check=False,
             **_NO_WINDOW_KWARGS,

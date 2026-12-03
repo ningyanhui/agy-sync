@@ -48,6 +48,7 @@ def default_sync_config(os_name: str | None = None) -> dict[str, Any]:
         "driveFolderPath": "",
         "gitRepoUrl": "",
         "gitBranch": "main",
+        "gitProxyUrl": "",
         "gdriveAccount": "",
         "pullIntervalMinutes": 30,
         "autoSyncEnabled": True,

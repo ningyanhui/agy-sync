@@ -137,6 +137,10 @@
                 <span data-i18n="gitBranchLabel">同步分支</span>
                 <input type="text" id="gitBranchInput" value="main" />
               </label>
+              <label class="full">
+                <span data-i18n="gitProxyLabel">Git 代理地址（留空自动探测系统代理，填 direct 强制直连）</span>
+                <input type="text" id="gitProxyInput" data-i18n-placeholder="gitProxyPh" placeholder="例如 http://127.0.0.1:7897 或 socks5h://127.0.0.1:7897（留空自动）" />
+              </label>
             </div>
             <div class="btn-group" style="margin-top:8px; align-items:center;">
               <button id="createGhRepoBtn" class="btn" data-i18n="createGhRepoBtn">用 gh 一键创建私有仓库</button>
@@ -294,7 +298,7 @@
 
         <div class="card">
           <h2 data-i18n="snapshotsTitle">同步前自动快照与一键回滚</h2>
-          <p class="hint" data-i18n="snapshotsHint">每次拉取或确认删除前自动备份，保留最近 10 份。</p>
+          <p class="hint" data-i18n="snapshotsHint">每次拉取或确认删除前自动备份，保留最近 3 份。</p>
           <div id="snapshotsList" class="items-list"></div>
         </div>
       </section>
