@@ -14,6 +14,7 @@ from typing import Any
 
 from .config_store import load_sync_config, save_sync_config, utc_now_iso
 from .conv_sync import (
+    _resolve_root_cid,
     export_conversations_unpacked,
     export_eligible_conversations,
     import_conversation_archive,
@@ -227,6 +228,57 @@ def _write_tar_from_files(
             tar.addfile(info, io.BytesIO(raw))
 
     return manifest_files
+
+
+def _filter_pending_conv_deletes(
+    merged_convs: dict[str, Any],
+    pending_del: set[str],
+) -> tuple[dict[str, Any], list[str]]:
+    if not pending_del:
+        return merged_convs, []
+    parent_map = {
+        str(cid): str(entry.get("parentConversationId") or "")
+        for cid, entry in merged_convs.items()
+        if isinstance(entry, dict) and entry.get("parentConversationId")
+    }
+    kept: dict[str, Any] = {}
+    dropped: list[str] = []
+    for cid, entry in merged_convs.items():
+        if isinstance(entry, dict) and entry.get("canonicalProjectId", "_global") == "_global":
+            if _resolve_root_cid(str(cid), parent_map) in pending_del:
+                dropped.append(str(cid))
+                continue
+        kept[cid] = entry
+    return kept, dropped
+
+
+def _load_remote_parent_map(conv_idx_file: Path) -> dict[str, str]:
+    if not conv_idx_file.exists():
+        return {}
+    try:
+        convs = json.loads(conv_idx_file.read_text(encoding="utf-8")).get("conversations") or {}
+        return {
+            str(cid): str(entry.get("parentConversationId") or "")
+            for cid, entry in convs.items()
+            if isinstance(entry, dict) and entry.get("parentConversationId")
+        }
+    except Exception:
+        return {}
+
+
+def _auto_select_pulled_global_convs(sync_config: dict[str, Any], conv_results: list[dict[str, Any]]) -> None:
+    selected = {str(x) for x in (sync_config.get("selectedGlobalConversations") or []) if x}
+    excluded = {str(x) for x in (sync_config.get("excludedGlobalConversations") or []) if x}
+    pending_del = {str(x) for x in (sync_config.get("pendingRemoteConvDeletes") or []) if x}
+    for res in conv_results:
+        if res.get("canonicalProjectId") != "_global":
+            continue
+        if res.get("action") not in ("imported", "unchanged", "skipped_local_newer"):
+            continue
+        rcid = str(res.get("rootConversationId") or res.get("conversationId") or "").strip()
+        if rcid and rcid not in excluded and rcid not in pending_del:
+            selected.add(rcid)
+    sync_config["selectedGlobalConversations"] = sorted(selected)
 
 
 def prepare_push(
@@ -451,6 +503,9 @@ def prepare_push(
             if loc_key >= rem_key:
                 merged_convs[cid] = local_entry
 
+        pending_conv_del = {str(x) for x in (sync_config.get("pendingRemoteConvDeletes") or []) if x}
+        merged_convs, dropped_conv_cids = _filter_pending_conv_deletes(merged_convs, pending_conv_del)
+
         merged_conv_index = {
             "schemaVersion": 1,
             "conversations": merged_convs,
@@ -520,6 +575,9 @@ def prepare_push(
     drive_folder = (sync_config.get("driveFolderPath") or "").strip()
     if transport == "drive-folder" and drive_folder:
         root_dst = Path(drive_folder).expanduser() / (sync_config.get("driveRootName") or "AntigravitySync")
+        if do_convs:
+            for dcid in dropped_conv_cids:
+                (root_dst / "conversations" / "_global" / f"{dcid}.tar.gz").unlink(missing_ok=True)
         for item in artifacts:
             dst = root_dst / item["remotePath"]
             dst.parent.mkdir(parents=True, exist_ok=True)
@@ -530,6 +588,7 @@ def prepare_push(
         sync_config["knownSyncedItems"] = known_after_push
         sync_config["pendingRemoteDeletes"] = {}
         sync_config["pendingDeviceRemovals"] = []
+        sync_config["pendingRemoteConvDeletes"] = []
         save_sync_config(paths, sync_config)
         update_progress(
             paths,
@@ -590,6 +649,7 @@ def mark_pushed(
     sync_config["lastSyncedTransport"] = str(sync_config.get("transport") or "gdrive-cli")
     sync_config["pendingRemoteDeletes"] = {}
     sync_config["pendingDeviceRemovals"] = []
+    sync_config["pendingRemoteConvDeletes"] = []
     save_sync_config(paths, sync_config)
     update_progress(
         paths,
@@ -636,11 +696,21 @@ def plan_pull(
 
     if conv_file.exists() and (include_proj or include_global):
         conv_idx = json.loads(conv_file.read_text(encoding="utf-8"))
-        for cid, entry in (conv_idx.get("conversations") or {}).items():
+        conv_map = conv_idx.get("conversations") or {}
+        rem_parent_map = {
+            str(cid): str(entry.get("parentConversationId") or "")
+            for cid, entry in conv_map.items()
+            if isinstance(entry, dict) and entry.get("parentConversationId")
+        }
+        excluded_global = {str(x) for x in (sync_config.get("excludedGlobalConversations") or []) if x}
+        pending_conv_del = {str(x) for x in (sync_config.get("pendingRemoteConvDeletes") or []) if x}
+        for cid, entry in conv_map.items():
             pid = entry.get("canonicalProjectId", "_global")
             if pid == "_global":
                 if include_global:
-                    conv_downloads.append(entry["archiveRel"])
+                    rcid = _resolve_root_cid(str(cid), rem_parent_map)
+                    if rcid not in excluded_global and rcid not in pending_conv_del:
+                        conv_downloads.append(entry["archiveRel"])
             elif not include_proj:
                 continue
             elif pid in excluded_projects:
@@ -825,6 +895,7 @@ def apply_pull(
     if (modules.get("conversations", True) or modules.get("globalConversations", True)) and conv_root.exists():
         indexed_rels: dict[str, str] = {}
         conv_idx_file = pull_dir / "conversations-index.json"
+        rem_parent_map = _load_remote_parent_map(conv_idx_file)
         if conv_idx_file.exists():
             try:
                 raw_idx = json.loads(conv_idx_file.read_text(encoding="utf-8")).get("conversations") or {}
@@ -841,7 +912,7 @@ def apply_pull(
                 canonical_arc = pull_dir / canonical_rel
                 if canonical_arc.exists() and arc.resolve() != canonical_arc.resolve():
                     continue
-            res = import_conversation_archive(paths, sync_config, arc, local_projects, dry_run=dry_run)
+            res = import_conversation_archive(paths, sync_config, arc, local_projects, dry_run=dry_run, parent_map=rem_parent_map)
             conv_results.append(res)
 
     dep_result: dict[str, Any]
@@ -866,6 +937,7 @@ def apply_pull(
                     "syncedAt": now_iso,
                 }
         sync_config["knownSyncedItems"] = known
+        _auto_select_pulled_global_convs(sync_config, conv_results)
         save_sync_config(paths, sync_config)
 
     secrets_apply_res: dict[str, Any] | None = None
@@ -1063,6 +1135,11 @@ def export_unpacked_tree_for_git(
         )
         merged_convs = dict(existing_conv_idx)
         merged_convs.update(conv_res.get("conversations") or {})
+        pending_conv_del = {str(x) for x in (sync_config.get("pendingRemoteConvDeletes") or []) if x}
+        merged_convs, dropped_conv_cids = _filter_pending_conv_deletes(merged_convs, pending_conv_del)
+        for dcid in dropped_conv_cids:
+            shutil.rmtree(sync_root / "conversations" / "_global" / dcid, ignore_errors=True)
+            (sync_root / "conversations" / "_global" / f"{dcid}.tar.gz").unlink(missing_ok=True)
         conv_idx_path.write_text(
             json.dumps({"schemaVersion": 2, "conversations": merged_convs}, indent=2, ensure_ascii=False) + "\n",
             encoding="utf-8",
@@ -1131,7 +1208,8 @@ def apply_pull_from_git_tree(
 ) -> dict[str, Any]:
     """Pull from unpacked Git tree (with automatic fallback to legacy bundle tarballs)."""
     tree_dir = sync_root / "tree"
-    if not tree_dir.exists():
+    has_unpacked_layout = tree_dir.exists() or (sync_root / "tree-manifest.json").exists()
+    if not has_unpacked_layout:
         return apply_pull(paths, sync_config, staging_dir=sync_root, dry_run=dry_run, auto_install_deps=auto_install_deps, target_modules=target_modules)
 
     meta: dict[str, Any] = {}
@@ -1160,23 +1238,24 @@ def apply_pull_from_git_tree(
         snapshot_targets.append(paths.config_json_path)
 
     candidate_files: list[tuple[str, Path]] = []
-    for f in sorted(tree_dir.rglob("*")):
-        if not f.is_file():
-            continue
-        logical = f.relative_to(tree_dir).as_posix()
-        if not _module_matches_logical(logical, active_mod_set):
-            continue
-        if any(item_key_matches_logical(tk, logical) for tk in remote_tombstones):
-            continue
-        excluded, _ = is_excluded(logical, ignores)
-        if excluded:
-            continue
-        dest = _logical_to_dest_path(paths, logical)
-        if dest is None:
-            continue
-        candidate_files.append((logical, f))
-        if dest.exists():
-            snapshot_targets.append(dest)
+    if tree_dir.exists():
+        for f in sorted(tree_dir.rglob("*")):
+            if not f.is_file():
+                continue
+            logical = f.relative_to(tree_dir).as_posix()
+            if not _module_matches_logical(logical, active_mod_set):
+                continue
+            if any(item_key_matches_logical(tk, logical) for tk in remote_tombstones):
+                continue
+            excluded, _ = is_excluded(logical, ignores)
+            if excluded:
+                continue
+            dest = _logical_to_dest_path(paths, logical)
+            if dest is None:
+                continue
+            candidate_files.append((logical, f))
+            if dest.exists():
+                snapshot_targets.append(dest)
 
     snap_id = ""
     if not dry_run:
@@ -1227,17 +1306,18 @@ def apply_pull_from_git_tree(
     conv_results: list[dict[str, Any]] = []
     conv_root = sync_root / "conversations"
     if (modules.get("conversations", True) or modules.get("globalConversations", True)) and conv_root.exists():
+        rem_parent_map = _load_remote_parent_map(sync_root / "conversations-index.json")
         imported_cids: set[str] = set()
         for meta_f in sorted(conv_root.rglob("conv-meta.json")):
             c_dir = meta_f.parent
             imported_cids.add(c_dir.name)
-            res = import_conversation_dir(paths, sync_config, c_dir, local_projects, dry_run=dry_run)
+            res = import_conversation_dir(paths, sync_config, c_dir, local_projects, dry_run=dry_run, parent_map=rem_parent_map)
             conv_results.append(res)
         for arc in sorted(conv_root.rglob("*.tar.gz")):
             cid_stem = arc.name[:-len(".tar.gz")] if arc.name.endswith(".tar.gz") else arc.stem
             if cid_stem in imported_cids:
                 continue
-            res = import_conversation_archive(paths, sync_config, arc, local_projects, dry_run=dry_run)
+            res = import_conversation_archive(paths, sync_config, arc, local_projects, dry_run=dry_run, parent_map=rem_parent_map)
             conv_results.append(res)
 
     deps_manifest = meta.get("dependenciesManifest")
@@ -1269,6 +1349,7 @@ def apply_pull_from_git_tree(
                     "syncedAt": now_iso,
                 }
         sync_config["knownSyncedItems"] = known
+        _auto_select_pulled_global_convs(sync_config, conv_results)
         save_sync_config(paths, sync_config)
 
     secrets_apply_res: dict[str, Any] | None = None

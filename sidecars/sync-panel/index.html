@@ -269,6 +269,27 @@
           </div>
           <div id="nonGitProjectsList" class="items-list"></div>
         </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2 data-i18n="globalConvsTitle">无项目（全局）会话</h2>
+              <p class="hint" data-i18n="globalConvsHint">默认仅本机保存，勾选后同步该会话（含子 Agent 对话）；其他设备已勾选推送的会话将自动拉取。</p>
+            </div>
+            <div class="btn-group">
+              <div id="globalConvsCounts" class="summary-chips"></div>
+              <button id="selectAllGlobalConvsBtn" class="btn sm" type="button" data-i18n="batchSelectAllGlobal">全选当前</button>
+              <button id="deselectAllGlobalConvsBtn" class="btn sm" type="button" data-i18n="batchDeselectAllGlobal">全不选</button>
+              <button class="btn sm" data-sync-dir="pull" data-sync-modules="globalConversations" data-i18n="pullScopeBtn">拉取本区</button>
+              <button class="btn sm primary" data-sync-dir="push" data-sync-modules="globalConversations" data-i18n="pushScopeBtn">推送本区</button>
+            </div>
+          </div>
+          <div class="inline-form" style="margin-bottom: 10px;">
+            <input type="search" id="globalConvSearch" data-i18n-placeholder="globalConvSearchPh" placeholder="按标题或会话 ID 筛选无项目会话..." />
+          </div>
+          <div id="pendingRemoteConvDeletesArea"></div>
+          <div id="globalConvsList" class="items-list" style="max-height: 420px; overflow-y: auto;"></div>
+        </div>
       </section>
 
       <!-- Tab 4: Dependencies & Snapshots -->

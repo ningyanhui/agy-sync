@@ -84,7 +84,7 @@ const I18N = {
       agentsSkills: ['~/.agents/skills 技能库', '通用工作流 Skills（自动排除 .env 与 *.local.json）'],
       memories: ['MemPalace 记忆库', '~/.mempalace/ 跨设备记忆（排除锁文件）'],
       conversations: ['共有项目历史对话与产物', '仅当两端设备都存在该项目时才同步（按 Git remote 或绑定匹配）'],
-      globalConversations: ['无项目全局对话', '不绑定工作区的通用对话（outside-of-project）'],
+      globalConversations: ['无项目全局对话（按勾选白名单）', '不绑定工作区的通用对话；默认仅本机，在「项目与对话」中勾选的会话才会同步'],
       secrets: ['API Key 与环境变量（默认关闭）', '按勾选同步 .env、*.local.json、ai-providers.json 与跨系统环境变量（可选口令加密）'],
     },
     tabSecrets: '密钥与环境变量',
@@ -149,6 +149,12 @@ const I18N = {
     guideSecretsBody: '默认关闭，仅勾选的文件和变量会同步。强烈建议设置同步口令进行端到端加密后再推送，支持单独拉取/推送密钥模块。',
     guideDepsTitle: '使用说明 · 依赖检测与自动快照',
     guideDepsBody: '换机拉取后可一键检测并补装缺失的 npm / Python / MCP 依赖。每次拉取或删除前均会自动生成快照，支持随时一键回滚。',
+    globalConvsTitle: '无项目（全局）会话',
+    globalConvsHint: '默认仅本机保存，勾选后同步该会话（含子 Agent 对话）；其他设备已勾选推送的会话将自动拉取。',
+    globalConvSearchPh: '按标题或会话 ID 筛选无项目会话...',
+    batchSelectAllGlobal: '全选当前',
+    batchDeselectAllGlobal: '全不选',
+    noGlobalConvs: '暂无无项目（全局）会话。',
   },
   en: {
     loadingSubtitle: 'Loading sync status...',
@@ -235,7 +241,7 @@ const I18N = {
       agentsSkills: ['~/.agents/skills Library', 'Shared workflow skills (.env & *.local.json excluded)'],
       memories: ['MemPalace Memories', '~/.mempalace/ cross-device memories (locks excluded)'],
       conversations: ['Shared-Project Conversations', 'Synced ONLY when both devices have the project (Git remote or manual binding)'],
-      globalConversations: ['Global Conversations', 'Workspace-free conversations (outside-of-project)'],
+      globalConversations: ['Global Conversations (Opt-in Whitelist)', 'Workspace-free conversations; local-only by default, only checked items sync'],
       secrets: ['API Keys & Env Vars (Off by Default)', 'Opt-in sync for .env, *.local.json, ai-providers.json & cross-OS env vars (optional passphrase)'],
     },
     tabSecrets: 'Secrets & Env',
@@ -300,6 +306,12 @@ const I18N = {
     guideSecretsBody: 'Disabled by default; only explicitly checked files and env vars sync. Set a passphrase for PBKDF2+HMAC encryption, and use Pull/Push Section to sync secrets independently.',
     guideDepsTitle: 'Guide · Dependencies & Snapshots',
     guideDepsBody: 'Detect and install missing npm / Python / MCP dependencies after pulling on a new machine. Snapshots are created automatically before every pull or confirmed deletion.',
+    globalConvsTitle: 'Non-Project (Global) Conversations',
+    globalConvsHint: 'Local-only by default. Check items to sync (including subagent trajectories); items pushed by other devices are pulled automatically.',
+    globalConvSearchPh: 'Filter global conversations by title or ID...',
+    batchSelectAllGlobal: 'Select Visible',
+    batchDeselectAllGlobal: 'Deselect Visible',
+    noGlobalConvs: 'No non-project (global) conversations found.',
   },
 };
 
@@ -312,6 +324,10 @@ const ROUTE_TO_ACTION = {
   '/api/bind-project': 'bind_project',
   '/api/unbind-project': 'unbind_project',
   '/api/toggle-project': 'toggle_project',
+  '/api/toggle-global-conversation': 'toggle_global_conversation',
+  '/api/toggle-global-conversations-batch': 'toggle_global_conversations_batch',
+  '/api/delete-remote-global-conversation': 'delete_remote_global_conversation',
+  '/api/cancel-remote-conv-delete': 'cancel_remote_conv_delete',
   '/api/sync-now': 'sync_now',
   '/api/sync-progress': 'sync_progress',
   '/api/clear-progress': 'clear_progress',
@@ -513,6 +529,7 @@ function renderState(state) {
   renderDevices(state);
   renderReconcile(rec);
   renderProjects(state);
+  renderGlobalConversations(state);
   renderSecrets(state);
   renderDepsAndSnapshots(state.dependencies || {}, state.snapshots || []);
 }
@@ -1265,6 +1282,148 @@ function renderProjects(state) {
   });
 }
 
+function renderGlobalConversations(state) {
+  const dict = I18N[activeLang()] || I18N.en;
+  const zh = activeLang() === 'zh';
+  const gv = state.globalConversationsView || { counts: {}, conversations: [], pendingRemoteDeletes: [] };
+  const counts = gv.counts || {};
+  const countsEl = document.getElementById('globalConvsCounts');
+  if (countsEl) {
+    countsEl.innerHTML = [
+      [`${zh ? '总数' : 'Total'}: ${counts.total ?? 0}`, 'muted'],
+      [`${zh ? '已选' : 'Selected'}: ${counts.selected ?? 0}`, (counts.selected || 0) > 0 ? 'ok' : 'muted'],
+      [`${dict.status.synced[0]}: ${counts.synced ?? 0}`, (counts.synced || 0) > 0 ? 'ok' : 'muted'],
+      [`${dict.status.remote_only[0]}: ${counts.remoteOnly ?? 0}`, (counts.remoteOnly || 0) > 0 ? 'warn' : 'muted'],
+    ].map(([lbl, cls]) => `<span class="badge ${cls}">${escapeHtml(lbl)}</span>`).join('');
+  }
+
+  const premEl = document.getElementById('pendingRemoteConvDeletesArea');
+  if (premEl) {
+    const prem = gv.pendingRemoteDeletes || [];
+    premEl.innerHTML = prem.length === 0 ? '' : `
+      <div class="alert-card" style="margin-bottom: 10px;">
+        <strong>${zh ? `待从云端移除的无项目会话 (${prem.length})` : `Queued Cloud Conversation Deletions (${prem.length})`}</strong>
+        <div class="items-list">
+          ${prem.map((d) => `
+            <div class="row-item">
+              <div class="row-main">
+                <div class="row-title">${escapeHtml(d.title || (zh ? '(无标题)' : '(Untitled)'))}</div>
+                <div class="row-sub">${escapeHtml(d.conversationId)}</div>
+              </div>
+              <button class="btn sm" data-cancel-conv-del="${escapeHtml(d.conversationId)}">${escapeHtml(t('undoBtn'))}</button>
+            </div>
+          `).join('')}
+        </div>
+      </div>
+    `;
+    premEl.querySelectorAll('button[data-cancel-conv-del]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        try {
+          const next = await api('/api/cancel-remote-conv-delete', { conversationId: btn.dataset.cancelConvDel });
+          renderState(next);
+          showToast(zh ? '已撤销云端删除' : 'Canceled cloud deletion');
+        } catch (e) {
+          showToast(e.message);
+        }
+      });
+    });
+  }
+
+  const listEl = document.getElementById('globalConvsList');
+  if (!listEl) return;
+  const query = (document.getElementById('globalConvSearch')?.value || '').trim().toLowerCase();
+  const filtered = (gv.conversations || []).filter((c) => {
+    if (!query) return true;
+    return (c.title || '').toLowerCase().includes(query) || (c.conversationId || '').toLowerCase().includes(query);
+  });
+  window.__AGY_GLOBAL_CONV_IDS__ = filtered.map((c) => c.conversationId);
+
+  listEl.innerHTML = filtered.length === 0
+    ? `<div class="empty-box">${escapeHtml(t('noGlobalConvs'))}</div>`
+    : filtered.map((c) => {
+        const [stLabel, stCls] = dict.status[c.syncStatus] || [c.syncStatus, 'muted'];
+        const titleText = c.title || (zh ? '(无标题会话)' : '(Untitled)');
+        const stepBadge = `<span class="badge muted">${c.stepCount || 0} ${zh ? '步' : 'steps'}</span>`;
+        const subBadge = c.subagentCount > 0
+          ? `<span class="badge muted">+${c.subagentCount} ${zh ? '子会话' : 'subagents'}</span>`
+          : '';
+        const timeStr = (c.lastModifiedTime || '').replace('T', ' ').replace(/\.\d+Z$/, 'Z');
+        const subLine = `${timeStr ? `${timeStr} · ` : ''}${c.conversationId.slice(0, 8)}`;
+        const delBtn = c.inRemote && !c.pendingRemoteDelete
+          ? `<button class="btn sm danger-outline" data-remote-conv-del="${escapeHtml(c.conversationId)}" data-conv-title="${escapeHtml(titleText)}">${escapeHtml(t('remoteDeleteBtn'))}</button>`
+          : '';
+        return `
+          <div class="row-item">
+            <div class="row-main">
+              <div class="row-title">
+                <span>${escapeHtml(titleText)}</span>
+                <span class="badge ${stCls}">${escapeHtml(stLabel)}</span>
+                ${stepBadge}
+                ${subBadge}
+              </div>
+              <div class="row-sub">${escapeHtml(subLine)}</div>
+            </div>
+            <div class="btn-group">
+              ${delBtn}
+              <label class="switch-wrap">
+                <span class="switch-label">${escapeHtml(c.selected ? t('participateSync') : t('localOnlySwitch'))}</span>
+                <input type="checkbox" data-global-conv-toggle="${escapeHtml(c.conversationId)}" ${c.selected ? 'checked' : ''} />
+                <span class="slider"></span>
+              </label>
+            </div>
+          </div>
+        `;
+      }).join('');
+
+  listEl.querySelectorAll('input[data-global-conv-toggle]').forEach((inp) => {
+    inp.addEventListener('change', async () => {
+      try {
+        const next = await api('/api/toggle-global-conversation', {
+          conversationId: inp.dataset.globalConvToggle,
+          selected: inp.checked,
+        });
+        renderState(next);
+        showToast(inp.checked ? t('participateSync') : t('localOnlySwitch'));
+      } catch (e) {
+        showToast(e.message);
+      }
+    });
+  });
+
+  listEl.querySelectorAll('button[data-remote-conv-del]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const cid = btn.dataset.remoteConvDel;
+      const title = btn.dataset.convTitle || cid;
+      openModal({
+        title: zh ? `从云端删除「${title}」？` : `Delete "${title}" from cloud?`,
+        body: zh
+          ? '将从云端索引和同步仓库中移除该全局会话（含子会话），本机历史对话会完整保留，并自动取消勾选。'
+          : 'Removes this global conversation (and its subagents) from cloud storage while keeping your local copy.',
+        buttons: [
+          { label: zh ? '取消' : 'Cancel' },
+          {
+            label: zh ? '从云端删除' : 'Delete from Cloud',
+            cls: 'danger',
+            onClick: async () => {
+              try {
+                const next = await api('/api/delete-remote-global-conversation', { conversationId: cid });
+                renderState(next);
+                if (next.syncStarted) {
+                  renderProgressCard(next.progress);
+                  startProgressPolling();
+                }
+                showToast(zh ? '已提交云端会话删除' : 'Cloud conversation deletion queued');
+              } catch (e) {
+                showToast(e.message);
+              }
+            },
+          },
+        ],
+      });
+    });
+  });
+}
+
 function renderDepsAndSnapshots(deps, snapshots) {
   const missingCount = (deps.missingRuntimes?.length || 0) +
     (deps.missingMarketplacePlugins?.length || 0) +
@@ -1581,6 +1740,29 @@ document.getElementById('addSecretEnvBtn')?.addEventListener('click', async () =
   }
 });
 document.getElementById('itemSearch').addEventListener('input', () => currentState && renderReconcile(currentState.reconciliation));
+document.getElementById('globalConvSearch')?.addEventListener('input', () => currentState && renderGlobalConversations(currentState));
+
+document.getElementById('selectAllGlobalConvsBtn')?.addEventListener('click', async () => {
+  const ids = window.__AGY_GLOBAL_CONV_IDS__ || [];
+  if (!ids.length) return;
+  try {
+    const next = await api('/api/toggle-global-conversations-batch', { conversationIds: ids, selected: true });
+    renderState(next);
+  } catch (e) {
+    showToast(e.message);
+  }
+});
+
+document.getElementById('deselectAllGlobalConvsBtn')?.addEventListener('click', async () => {
+  const ids = window.__AGY_GLOBAL_CONV_IDS__ || [];
+  if (!ids.length) return;
+  try {
+    const next = await api('/api/toggle-global-conversations-batch', { conversationIds: ids, selected: false });
+    renderState(next);
+  } catch (e) {
+    showToast(e.message);
+  }
+});
 
 document.querySelectorAll('button[data-collapse-target]').forEach((btn) => {
   btn.addEventListener('click', () => {

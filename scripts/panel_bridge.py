@@ -17,6 +17,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 from agy_sync.bundle_sync import apply_pull, prepare_push, scan_local_state  # noqa: E402
 from agy_sync.config_store import load_sync_config, save_sync_config, utc_now_iso  # noqa: E402
+from agy_sync.conv_sync import build_global_conversations_view  # noqa: E402
 from agy_sync.deps_provisioner import check_dependencies, install_dependencies  # noqa: E402
 from agy_sync.git_transport import create_private_github_repo, has_remote_git_changes  # noqa: E402
 from agy_sync.paths import SyncPaths, resolve_remote_cache_dir  # noqa: E402
@@ -77,6 +78,7 @@ def _build_state(paths: SyncPaths) -> dict[str, Any]:
         "secretsView": build_secrets_view(paths, cfg),
         "projects": status.get("localProjects", []),
         "projectsView": build_projects_view(paths, cfg),
+        "globalConversationsView": build_global_conversations_view(paths, cfg),
         "dependencies": deps,
         "snapshots": snapshots,
     }
@@ -322,6 +324,92 @@ def dispatch(action: str, args: dict[str, Any], paths: SyncPaths | None = None) 
         cfg["excludedProjects"] = sorted(set(exc))
         save_sync_config(paths, cfg)
         return _build_state(paths)
+
+    if action == "toggle_global_conversation":
+        cid = str(args.get("conversationId") or "").strip()
+        selected = bool(args.get("selected", True))
+        if not cid:
+            return {"ok": False, "error": "conversationId is required"}
+        sel = {str(x) for x in (cfg.get("selectedGlobalConversations") or []) if x}
+        exc = {str(x) for x in (cfg.get("excludedGlobalConversations") or []) if x}
+        pdel = {str(x) for x in (cfg.get("pendingRemoteConvDeletes") or []) if x}
+        if selected:
+            sel.add(cid)
+            exc.discard(cid)
+            pdel.discard(cid)
+        else:
+            sel.discard(cid)
+            exc.add(cid)
+        cfg["selectedGlobalConversations"] = sorted(sel)
+        cfg["excludedGlobalConversations"] = sorted(exc)
+        cfg["pendingRemoteConvDeletes"] = sorted(pdel)
+        save_sync_config(paths, cfg)
+        state = _build_state(paths)
+        state["actionResult"] = {"ok": True, "conversationId": cid, "selected": selected}
+        return state
+
+    if action == "toggle_global_conversations_batch":
+        cids = [str(x).strip() for x in (args.get("conversationIds") or []) if str(x).strip()]
+        selected = bool(args.get("selected", True))
+        sel = {str(x) for x in (cfg.get("selectedGlobalConversations") or []) if x}
+        exc = {str(x) for x in (cfg.get("excludedGlobalConversations") or []) if x}
+        pdel = {str(x) for x in (cfg.get("pendingRemoteConvDeletes") or []) if x}
+        for cid in cids:
+            if selected:
+                sel.add(cid)
+                exc.discard(cid)
+                pdel.discard(cid)
+            else:
+                sel.discard(cid)
+                exc.add(cid)
+        cfg["selectedGlobalConversations"] = sorted(sel)
+        cfg["excludedGlobalConversations"] = sorted(exc)
+        cfg["pendingRemoteConvDeletes"] = sorted(pdel)
+        save_sync_config(paths, cfg)
+        state = _build_state(paths)
+        state["actionResult"] = {"ok": True, "updatedCount": len(cids), "selected": selected}
+        return state
+
+    if action == "delete_remote_global_conversation":
+        cid = str(args.get("conversationId") or "").strip()
+        if not cid:
+            return {"ok": False, "error": "conversationId is required"}
+        sel = {str(x) for x in (cfg.get("selectedGlobalConversations") or []) if x}
+        exc = {str(x) for x in (cfg.get("excludedGlobalConversations") or []) if x}
+        pdel = {str(x) for x in (cfg.get("pendingRemoteConvDeletes") or []) if x}
+        sel.discard(cid)
+        exc.add(cid)
+        pdel.add(cid)
+        cfg["selectedGlobalConversations"] = sorted(sel)
+        cfg["excludedGlobalConversations"] = sorted(exc)
+        cfg["pendingRemoteConvDeletes"] = sorted(pdel)
+        save_sync_config(paths, cfg)
+        can_bg, bg_transport = _can_run_background_sync(paths, cfg)
+        sync_started = False
+        if can_bg and not read_progress(paths).get("running") and not is_sync_locked(paths):
+            target_label = "private Git repository" if bg_transport == "git-repo" else "Google Drive"
+            _spawn_background_sync(
+                paths,
+                bg_transport,
+                detail=f"Removing global conversation from {target_label}...",
+                direction="push",
+                modules=["globalConversations"],
+            )
+            sync_started = True
+        state = _build_state(paths)
+        state["actionResult"] = {"ok": True, "conversationId": cid}
+        state["syncStarted"] = sync_started
+        return state
+
+    if action == "cancel_remote_conv_delete":
+        cid = str(args.get("conversationId") or "").strip()
+        pdel = {str(x) for x in (cfg.get("pendingRemoteConvDeletes") or []) if x}
+        pdel.discard(cid)
+        cfg["pendingRemoteConvDeletes"] = sorted(pdel)
+        save_sync_config(paths, cfg)
+        state = _build_state(paths)
+        state["actionResult"] = {"ok": True, "conversationId": cid}
+        return state
 
     if action == "sync_progress":
         return {"ok": True, "progress": read_progress(paths)}

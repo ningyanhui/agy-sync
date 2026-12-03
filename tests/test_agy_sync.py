@@ -264,6 +264,7 @@ class TestAgySync(unittest.TestCase):
                 "shared-app": str(win_shared_proj),
                 "company-secret": str(win_company_proj),
             }
+            win_cfg["selectedGlobalConversations"] = ["conv-global"]
             save_sync_config(win_paths, win_cfg)
 
             push_res = prepare_push(win_paths, win_cfg)
@@ -1079,6 +1080,7 @@ class TestAgySync(unittest.TestCase):
                 "driveFolderPath": str(drive_dir),
                 "projectBindings": {"proj-keep": str(proj_keep), "proj-skip": str(proj_skip)},
                 "excludedProjects": ["proj-skip"],
+                "selectedGlobalConversations": [cid_a_global],
             })
             save_sync_config(win_paths, win_cfg)
             prepare_push(win_paths, load_sync_config(win_paths))
@@ -1119,6 +1121,7 @@ class TestAgySync(unittest.TestCase):
                 "transport": "git-repo",
                 "gitRepoUrl": str(bare_remote),
                 "gitBranch": "main",
+                "selectedGlobalConversations": [cid_b_global],
             })
             save_sync_config(mac_paths, mac_cfg)
             res_b = run_git_repo_sync(mac_paths, load_sync_config(mac_paths))
@@ -1520,6 +1523,7 @@ class TestAgySync(unittest.TestCase):
                 "transport": "git-repo",
                 "gitRepoUrl": str(bare_remote),
                 "gitBranch": "main",
+                "selectedGlobalConversations": [cid],
             })
             save_sync_config(dev_a, cfg_a)
             res_a = run_git_repo_sync(dev_a, load_sync_config(dev_a))
@@ -1659,6 +1663,7 @@ class TestAgySync(unittest.TestCase):
                 "transport": "git-repo",
                 "gitRepoUrl": str(bare_remote),
                 "gitBranch": "main",
+                "selectedGlobalConversations": cids,
             })
             save_sync_config(dev_a, cfg_a)
             res = run_git_repo_sync(dev_a, load_sync_config(dev_a), direction="both", compact=True, batch_bytes=1200)
@@ -1811,6 +1816,112 @@ class TestAgySync(unittest.TestCase):
             self.assertTrue(
                 any(a["target"] == "office-docx" and "jsdom@28.1.0" in a.get("command", "") for a in dry["actions"])
             )
+
+    def test_selective_global_conversations_whitelist_subagents_and_remote_delete(self) -> None:
+        from agy_sync.conv_sync import build_global_conversations_view
+        from agy_sync.git_transport import git_mirror_dir, run_git_repo_sync
+
+        if not __import__("shutil").which("git"):
+            self.skipTest("git not available")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bare_remote = root / "global_conv.git"
+            subprocess.run(["git", "init", "--bare", str(bare_remote)], check=True, capture_output=True)
+
+            dev_a = SyncPaths.discover(home_dir=root / "dev_a")
+            dev_b = SyncPaths.discover(home_dir=root / "dev_b")
+            _init_summaries_db(dev_a.conversation_summaries_db)
+            _init_summaries_db(dev_b.conversation_summaries_db)
+
+            cid_root = "10000000-0000-0000-0000-000000000001"
+            cid_sub = "10000000-0000-0000-0000-000000000002"
+            cid_unselected = "20000000-0000-0000-0000-000000000003"
+            for cid in (cid_root, cid_sub, cid_unselected):
+                _init_conv_db(dev_a.conversations_dir / f"{cid}.db", 3)
+
+            conn_a = sqlite3.connect(str(dev_a.conversation_summaries_db))
+            conn_a.execute(
+                "INSERT INTO conversation_summaries (conversation_id, title, step_count, last_modified_time, workspace_uris, project_id, parent_conversation_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (cid_root, "Keep Me Global", 6, "2026-12-03T10:00:00Z", "", "outside-of-project", ""),
+            )
+            conn_a.execute(
+                "INSERT INTO conversation_summaries (conversation_id, title, step_count, last_modified_time, workspace_uris, project_id, parent_conversation_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (cid_sub, "Subagent", 2, "2026-12-03T10:01:00Z", "", "outside-of-project", cid_root),
+            )
+            conn_a.execute(
+                "INSERT INTO conversation_summaries (conversation_id, title, step_count, last_modified_time, workspace_uris, project_id, parent_conversation_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (cid_unselected, "Local Only Test", 1, "2026-12-03T11:00:00Z", "", "outside-of-project", ""),
+            )
+            conn_a.commit()
+            conn_a.close()
+
+            cfg_a = load_sync_config(dev_a)
+            cfg_a.update({
+                "syncEnabled": True,
+                "deviceId": "dev-a",
+                "transport": "git-repo",
+                "gitRepoUrl": str(bare_remote),
+                "gitBranch": "main",
+            })
+            save_sync_config(dev_a, cfg_a)
+
+            # 1. Default whitelist: nothing checked -> nothing exported
+            res_a0 = run_git_repo_sync(dev_a, load_sync_config(dev_a))
+            self.assertTrue(res_a0["ok"])
+            mirror_a = git_mirror_dir(dev_a) / "AntigravitySync"
+            idx_a0 = json.loads((mirror_a / "conversations-index.json").read_text(encoding="utf-8"))
+            self.assertEqual(idx_a0["conversations"], {})
+
+            # 2. Check root conversation via panel_dispatch -> exports root + subagent, skips unselected
+            st_a = panel_dispatch("toggle_global_conversation", {"conversationId": cid_root, "selected": True}, paths=dev_a)
+            gv_a = st_a["globalConversationsView"]
+            self.assertEqual(gv_a["counts"]["total"], 2)  # only root conversations shown
+            self.assertEqual(gv_a["counts"]["selected"], 1)
+            row_root = next(c for c in gv_a["conversations"] if c["conversationId"] == cid_root)
+            self.assertEqual(row_root["subagentCount"], 1)
+
+            res_a1 = run_git_repo_sync(dev_a, load_sync_config(dev_a))
+            self.assertTrue(res_a1["ok"])
+            idx_a1 = json.loads((mirror_a / "conversations-index.json").read_text(encoding="utf-8"))
+            self.assertEqual(set(idx_a1["conversations"].keys()), {cid_root, cid_sub})
+
+            # 3. Device B pulls -> auto-imports root + subagent and adds cid_root to selectedGlobalConversations
+            cfg_b = load_sync_config(dev_b)
+            cfg_b.update({
+                "syncEnabled": True,
+                "deviceId": "dev-b",
+                "transport": "git-repo",
+                "gitRepoUrl": str(bare_remote),
+                "gitBranch": "main",
+            })
+            save_sync_config(dev_b, cfg_b)
+            res_b1 = run_git_repo_sync(dev_b, load_sync_config(dev_b))
+            self.assertTrue(res_b1["ok"])
+            self.assertTrue((dev_b.conversations_dir / f"{cid_root}.db").exists())
+            self.assertTrue((dev_b.conversations_dir / f"{cid_sub}.db").exists())
+            self.assertFalse((dev_b.conversations_dir / f"{cid_unselected}.db").exists())
+            self.assertIn(cid_root, load_sync_config(dev_b)["selectedGlobalConversations"])
+
+            # 4. Uncheck on Device B -> added to excludedGlobalConversations, local DB kept, subsequent pull does not re-select
+            panel_dispatch("toggle_global_conversation", {"conversationId": cid_root, "selected": False}, paths=dev_b)
+            cfg_b2 = load_sync_config(dev_b)
+            self.assertNotIn(cid_root, cfg_b2["selectedGlobalConversations"])
+            self.assertIn(cid_root, cfg_b2["excludedGlobalConversations"])
+            run_git_repo_sync(dev_b, cfg_b2)
+            self.assertNotIn(cid_root, load_sync_config(dev_b)["selectedGlobalConversations"])
+
+            # 5. Delete remote global conversation on Device A -> removes root & subagent from cloud, keeps local DB
+            from unittest.mock import patch as _mock_patch
+            with _mock_patch("panel_bridge._spawn_background_sync", return_value={"running": False}):
+                panel_dispatch("delete_remote_global_conversation", {"conversationId": cid_root}, paths=dev_a)
+            run_git_repo_sync(dev_a, load_sync_config(dev_a), direction="push", target_modules=["globalConversations"])
+            idx_a2 = json.loads((mirror_a / "conversations-index.json").read_text(encoding="utf-8"))
+            self.assertEqual(idx_a2["conversations"], {})
+            self.assertFalse((mirror_a / "conversations" / "_global" / cid_root).exists())
+            self.assertFalse((mirror_a / "conversations" / "_global" / cid_sub).exists())
+            self.assertTrue((dev_a.conversations_dir / f"{cid_root}.db").exists())
+            self.assertEqual(build_global_conversations_view(dev_a, load_sync_config(dev_a))["counts"]["synced"], 0)
 
 
 if __name__ == "__main__":

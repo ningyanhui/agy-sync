@@ -64,6 +64,9 @@ def default_sync_config(os_name: str | None = None) -> dict[str, Any]:
         "lastSyncedHashes": {},
         "excludedItems": {"skills": [], "plugins": [], "rules": []},
         "excludedProjects": [],
+        "selectedGlobalConversations": [],
+        "excludedGlobalConversations": [],
+        "pendingRemoteConvDeletes": [],
         "knownSyncedItems": {},
         "dismissedTombstones": {},
         "pendingRemoteDeletes": {},
@@ -98,6 +101,8 @@ def load_sync_config(paths: SyncPaths) -> dict[str, Any]:
             merged["excludedItems"] = exc
         elif k == "excludedProjects" and isinstance(v, list):
             merged["excludedProjects"] = [str(x) for x in v if x]
+        elif k in ("selectedGlobalConversations", "excludedGlobalConversations", "pendingRemoteConvDeletes") and isinstance(v, list):
+            merged[k] = sorted({str(x).strip() for x in v if str(x).strip()})
         elif k == "pendingRemoteDeletes" and isinstance(v, dict):
             merged["pendingRemoteDeletes"] = {
                 str(pk): pv for pk, pv in v.items() if pk and isinstance(pv, dict)

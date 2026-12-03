@@ -14,7 +14,15 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from .paths import SyncPaths, file_uri_to_path, is_safe_tar_member, normalize_compare_path, path_to_file_uri, safe_join
+from .paths import (
+    SyncPaths,
+    file_uri_to_path,
+    is_safe_tar_member,
+    normalize_compare_path,
+    path_to_file_uri,
+    resolve_remote_cache_dir,
+    safe_join,
+)
 from .project_matcher import inspect_local_project
 from .secrets_filter import is_excluded
 
@@ -212,6 +220,27 @@ def _resolve_conversation_canonical_project(
     return "_global", "global"
 
 
+def _resolve_root_cid(cid: str, parent_map: dict[str, str]) -> str:
+    """Trace parentConversationId chain to the root conversation ID with cycle guard."""
+    cur = str(cid or "").strip()
+    seen: set[str] = set()
+    while cur and cur not in seen:
+        seen.add(cur)
+        parent = str(parent_map.get(cur) or "").strip()
+        if not parent:
+            break
+        cur = parent
+    return cur
+
+
+def is_global_conversation_selected(root_cid: str, sync_config: dict[str, Any]) -> bool:
+    """Return True if a root _global conversation is opted-in and not excluded/pending-deleted."""
+    selected = {str(x) for x in (sync_config.get("selectedGlobalConversations") or []) if x}
+    excluded = {str(x) for x in (sync_config.get("excludedGlobalConversations") or []) if x}
+    pending_del = {str(x) for x in (sync_config.get("pendingRemoteConvDeletes") or []) if x}
+    return root_cid in selected and root_cid not in excluded and root_cid not in pending_del
+
+
 def list_local_conversations(paths: SyncPaths, sync_config: dict[str, Any]) -> list[dict[str, Any]]:
     """Read conversation_summaries.db (read-only) and attach canonical project IDs."""
     db_path = paths.conversation_summaries_db
@@ -265,6 +294,7 @@ def export_eligible_conversations(
     """Export changed conversations into per-conversation .tar.gz archives and return index."""
     staging_conv_dir.mkdir(parents=True, exist_ok=True)
     convs = list_local_conversations(paths, sync_config)
+    parent_map = {item["conversationId"]: item.get("parentConversationId", "") for item in convs}
     user_ignores = sync_config.get("ignorePatterns") or []
     excluded_projects = set(str(x) for x in (sync_config.get("excludedProjects") or []))
     prev_hashes: dict[str, str] = sync_config.get("lastSyncedHashes") or {}
@@ -275,9 +305,11 @@ def export_eligible_conversations(
     for item in convs:
         cid = item["conversationId"]
         canon_pid = item["canonicalProjectId"]
-        if canon_pid == "_global" and not include_global:
-            continue
-        if canon_pid != "_global":
+        if canon_pid == "_global":
+            root_cid = _resolve_root_cid(cid, parent_map)
+            if not include_global or not is_global_conversation_selected(root_cid, sync_config):
+                continue
+        else:
             if not include_projects:
                 continue
             if canon_pid in excluded_projects:
@@ -379,6 +411,7 @@ def export_conversations_unpacked(
     """Export changed conversations as unpacked directories (preserving 100% of brain/ incl. .system_generated & scratch)."""
     conv_root_dir.mkdir(parents=True, exist_ok=True)
     convs = list_local_conversations(paths, sync_config)
+    parent_map = {item["conversationId"]: item.get("parentConversationId", "") for item in convs}
     user_ignores = sync_config.get("ignorePatterns") or []
     excluded_projects = set(str(x) for x in (sync_config.get("excludedProjects") or []))
     prev_hashes: dict[str, str] = sync_config.get("lastSyncedHashes") or {}
@@ -390,9 +423,11 @@ def export_conversations_unpacked(
     for item in convs:
         cid = item["conversationId"]
         canon_pid = item["canonicalProjectId"]
-        if canon_pid == "_global" and not include_global:
-            continue
-        if canon_pid != "_global":
+        if canon_pid == "_global":
+            root_cid = _resolve_root_cid(cid, parent_map)
+            if not include_global or not is_global_conversation_selected(root_cid, sync_config):
+                continue
+        else:
             if not include_projects or canon_pid in excluded_projects:
                 continue
 
@@ -543,6 +578,7 @@ def import_conversation_dir(
     src_dir: Path,
     local_projects: dict[str, dict[str, Any]],
     dry_run: bool = False,
+    parent_map: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Import a single unpacked conversation directory (with conversation.db or conversation.db.gz)."""
     meta_file = src_dir / "conv-meta.json"
@@ -555,10 +591,18 @@ def import_conversation_dir(
     row = meta["row"]
     remote_steps = int(row.get("step_count") or 0)
     remote_mtime = str(row.get("last_modified_time") or "")
+    pmap = dict(parent_map or {})
+    if cid not in pmap and row.get("parent_conversation_id"):
+        pmap[cid] = str(row.get("parent_conversation_id") or "")
+    root_cid = _resolve_root_cid(cid, pmap) if canon_pid == "_global" else cid
 
     if canon_pid == "_global":
         if not (sync_config.get("modules") or {}).get("globalConversations", True):
-            return {"conversationId": cid, "action": "skipped_global_disabled", "canonicalProjectId": canon_pid}
+            return {"conversationId": cid, "rootConversationId": root_cid, "action": "skipped_global_disabled", "canonicalProjectId": canon_pid}
+        excluded_global = {str(x) for x in (sync_config.get("excludedGlobalConversations") or []) if x}
+        pending_del = {str(x) for x in (sync_config.get("pendingRemoteConvDeletes") or []) if x}
+        if root_cid in excluded_global or root_cid in pending_del:
+            return {"conversationId": cid, "rootConversationId": root_cid, "action": "skipped_global_excluded", "canonicalProjectId": canon_pid}
         target_ws_uris = ""
         local_proj_path = ""
     else:
@@ -588,10 +632,11 @@ def import_conversation_dir(
             existing_ws_uris = str(existing[2] or "")
             ws_matches = canon_pid == "_global" or existing_ws_uris == target_ws_uris
             if local_steps == remote_steps and local_mtime >= remote_mtime and ws_matches:
-                return {"conversationId": cid, "action": "unchanged", "canonicalProjectId": canon_pid}
+                return {"conversationId": cid, "rootConversationId": root_cid, "action": "unchanged", "canonicalProjectId": canon_pid}
             if local_steps > remote_steps and local_mtime > remote_mtime and ws_matches:
                 return {
                     "conversationId": cid,
+                    "rootConversationId": root_cid,
                     "action": "skipped_local_newer",
                     "canonicalProjectId": canon_pid,
                     "localSteps": local_steps,
@@ -682,6 +727,7 @@ def import_conversation_dir(
     _upsert_summary_row(paths.conversation_summaries_db, row_to_store, target_ws_uris)
     return {
         "conversationId": cid,
+        "rootConversationId": root_cid,
         "action": "imported",
         "canonicalProjectId": canon_pid,
         "title": row.get("title", ""),
@@ -695,6 +741,7 @@ def import_conversation_archive(
     archive_path: Path,
     local_projects: dict[str, dict[str, Any]],
     dry_run: bool = False,
+    parent_map: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Import a single conversation .tar.gz if its project exists locally (or is _global)."""
     with tarfile.open(archive_path, "r:gz") as tar, tempfile.TemporaryDirectory() as tmp_dir:
@@ -708,4 +755,111 @@ def import_conversation_archive(
             dst.parent.mkdir(parents=True, exist_ok=True)
             with tar.extractfile(member) as src_f, open(dst, "wb") as dst_f:
                 shutil.copyfileobj(src_f, dst_f)
-        return import_conversation_dir(paths, sync_config, tmp_root, local_projects, dry_run=dry_run)
+        return import_conversation_dir(paths, sync_config, tmp_root, local_projects, dry_run=dry_run, parent_map=parent_map)
+
+
+def build_global_conversations_view(
+    paths: SyncPaths,
+    sync_config: dict[str, Any],
+    remote_conv_index: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build UI view of root _global (non-project) conversations with local/remote status."""
+    if remote_conv_index is None:
+        pull_dir = resolve_remote_cache_dir(paths, sync_config)
+        idx_file = pull_dir / "conversations-index.json"
+        if not idx_file.exists() and pull_dir != paths.staging_pull_dir:
+            idx_file = paths.staging_pull_dir / "conversations-index.json"
+        if idx_file.exists():
+            try:
+                remote_conv_index = json.loads(idx_file.read_text(encoding="utf-8"))
+            except Exception:
+                remote_conv_index = {}
+        else:
+            remote_conv_index = {}
+
+    local_convs = [c for c in list_local_conversations(paths, sync_config) if c.get("canonicalProjectId") == "_global"]
+    remote_convs_map = {
+        str(cid): entry
+        for cid, entry in ((remote_conv_index or {}).get("conversations") or {}).items()
+        if isinstance(entry, dict) and entry.get("canonicalProjectId", "_global") == "_global"
+    }
+
+    parent_map: dict[str, str] = {}
+    for cid, entry in remote_convs_map.items():
+        if entry.get("parentConversationId"):
+            parent_map[cid] = str(entry["parentConversationId"])
+    for c in local_convs:
+        if c.get("parentConversationId"):
+            parent_map[c["conversationId"]] = str(c["parentConversationId"])
+
+    local_by_cid = {c["conversationId"]: c for c in local_convs}
+    all_global_cids = set(local_by_cid.keys()) | set(remote_convs_map.keys())
+    subagent_counts: dict[str, int] = {}
+    root_cids: set[str] = set()
+    for cid in all_global_cids:
+        rcid = _resolve_root_cid(cid, parent_map)
+        root_cids.add(rcid)
+        if cid != rcid:
+            subagent_counts[rcid] = subagent_counts.get(rcid, 0) + 1
+
+    selected_set = {str(x) for x in (sync_config.get("selectedGlobalConversations") or []) if x}
+    excluded_set = {str(x) for x in (sync_config.get("excludedGlobalConversations") or []) if x}
+    pending_del_set = {str(x) for x in (sync_config.get("pendingRemoteConvDeletes") or []) if x}
+
+    items: list[dict[str, Any]] = []
+    counts = {"total": 0, "selected": 0, "synced": 0, "localOnly": 0, "remoteOnly": 0}
+    for rcid in root_cids:
+        loc = local_by_cid.get(rcid)
+        rem = remote_convs_map.get(rcid)
+        in_local = loc is not None
+        in_remote = rem is not None
+        if in_local and in_remote:
+            sync_status = "synced"
+            counts["synced"] += 1
+        elif in_local:
+            sync_status = "local_only"
+            counts["localOnly"] += 1
+        else:
+            sync_status = "remote_only"
+            counts["remoteOnly"] += 1
+
+        is_selected = rcid in selected_set and rcid not in excluded_set and rcid not in pending_del_set
+        if is_selected:
+            counts["selected"] += 1
+        counts["total"] += 1
+
+        title = str((loc or {}).get("title") or (rem or {}).get("title") or "").strip()
+        loc_steps = int((loc or {}).get("stepCount") or 0)
+        rem_steps = int((rem or {}).get("stepCount") or 0)
+        loc_mtime = str((loc or {}).get("lastModifiedTime") or "")
+        rem_mtime = str((rem or {}).get("lastModifiedTime") or "")
+        items.append({
+            "conversationId": rcid,
+            "title": title,
+            "stepCount": max(loc_steps, rem_steps),
+            "lastModifiedTime": max(loc_mtime, rem_mtime),
+            "subagentCount": subagent_counts.get(rcid, 0),
+            "inLocal": in_local,
+            "inRemote": in_remote,
+            "selected": is_selected,
+            "excluded": rcid in excluded_set,
+            "pendingRemoteDelete": rcid in pending_del_set,
+            "syncStatus": sync_status,
+        })
+
+    items.sort(key=lambda x: (x.get("lastModifiedTime") or "", x["conversationId"]), reverse=True)
+    pending_del_items = [
+        {"conversationId": it["conversationId"], "title": it["title"]}
+        for it in items
+        if it["pendingRemoteDelete"]
+    ]
+    for cid in sorted(pending_del_set):
+        if cid not in root_cids:
+            pending_del_items.append({"conversationId": cid, "title": ""})
+
+    return {
+        "enabled": bool((sync_config.get("modules") or {}).get("globalConversations", True)),
+        "counts": counts,
+        "conversations": items,
+        "pendingRemoteDeletes": pending_del_items,
+    }
