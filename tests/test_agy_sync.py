@@ -1760,6 +1760,58 @@ class TestAgySync(unittest.TestCase):
             ).stdout
             self.assertIn("A  good.txt", st)
 
+    def test_plugin_sync_cache_sidecar_and_runtime_deps(self) -> None:
+        from agy_sync.deps_provisioner import _rewrite_foreign_plugin_configs, check_dependencies, install_dependencies
+
+        # 1. secrets_filter must allow plugin source lib/cache/*.js while excluding runtime cache dirs
+        self.assertFalse(is_excluded("config/plugins/agy-dart/context/lib/cache/profiles.js")[0])
+        self.assertTrue(is_excluded("antigravity/cache/foo.bin")[0])
+        self.assertTrue(is_excluded("gemini/cache/bar.json")[0])
+        self.assertTrue(is_excluded("config/plugins/demo/.cache/item.json")[0])
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            paths = SyncPaths.discover(home_dir=root / "home")
+
+            # 2. sidecars/*/sidecar.json path rewriting + local executable fallback in mcp_config.json
+            mp_dir = paths.config_dir / "plugins" / "mempalace"
+            (mp_dir / "sidecars" / "palace").mkdir(parents=True)
+            (mp_dir / "sidecars" / "palace" / "sidecar.json").write_text(
+                json.dumps({"command": r"C:\Program Files\nodejs\node.exe", "args": ["main.mjs"]}),
+                encoding="utf-8",
+            )
+            fake_bin = paths.home_dir / ".local" / "bin" / "my-custom-mcp.exe"
+            fake_bin.parent.mkdir(parents=True)
+            fake_bin.write_text("stub", encoding="utf-8")
+            (mp_dir / "mcp_config.json").write_text(
+                json.dumps({"mcpServers": {"demo": {"command": r"D:\OtherUser\.local\bin\my-custom-mcp.exe"}}}),
+                encoding="utf-8",
+            )
+            rewritten = _rewrite_foreign_plugin_configs(
+                paths, "windows", {"node": r"C:\Node\node.exe", "python": r"C:\Py\python.exe"}, dry_run=False
+            )
+            self.assertEqual(len(rewritten), 2)
+            sc_data = json.loads((mp_dir / "sidecars" / "palace" / "sidecar.json").read_text(encoding="utf-8"))
+            self.assertEqual(sc_data["command"], r"C:\Node\node.exe")
+            mcp_data = json.loads((mp_dir / "mcp_config.json").read_text(encoding="utf-8"))
+            self.assertEqual(mcp_data["mcpServers"]["demo"]["command"], str(fake_bin))
+
+            # 3. runtime/dependencies.json detection & dry-run npm-runtime install
+            od_dir = paths.config_dir / "plugins" / "office-docx"
+            (od_dir / "runtime").mkdir(parents=True)
+            (od_dir / "runtime" / "dependencies.json").write_text(
+                json.dumps({"packages": [{"name": "jsdom", "version": "28.1.0"}]}),
+                encoding="utf-8",
+            )
+            audit = check_dependencies(paths)
+            self.assertTrue(
+                any(d["name"] == "office-docx" and d["type"] == "npm-runtime" for d in audit["missingPackageDeps"])
+            )
+            dry = install_dependencies(paths, dry_run=True)
+            self.assertTrue(
+                any(a["target"] == "office-docx" and "jsdom@28.1.0" in a.get("command", "") for a in dry["actions"])
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

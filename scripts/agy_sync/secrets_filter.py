@@ -12,7 +12,7 @@ EXCLUDED_DIR_NAMES = {
     "venv",
     "__pycache__",
     ".git",
-    "cache",
+    ".cache",
     "crashes",
     "daemon",
     "presence",
@@ -86,6 +86,10 @@ def is_excluded(logical_path: str, user_ignore_patterns: Iterable[str] = ()) -> 
         return True, "conflict_backup"
     if ".agy-sync.tmp" in filename_lower:
         return True, "temp_file"
+    if norm in ("antigravity/cache", "gemini/cache", "mempalace/cache") or norm.startswith(
+        ("antigravity/cache/", "gemini/cache/", "mempalace/cache/")
+    ):
+        return True, "excluded_dir:cache"
     if norm.startswith("antigravity/plugin_data/agy-sync/"):
         return True, "self_plugin_data"
 

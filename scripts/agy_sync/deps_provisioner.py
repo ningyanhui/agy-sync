@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+import site
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -272,6 +273,57 @@ def _resolve_package_dir(paths: SyncPaths, kind: str, name: str) -> Path:
     return paths.agents_dir / "skills" / name
 
 
+def _find_local_executable(base_name: str, home_dir: Path, runtimes: dict[str, str]) -> str:
+    """Locate an executable by basename across PATH, ~/.local/bin, and Python user/system Scripts dirs."""
+    clean = str(base_name or "").strip()
+    if not clean:
+        return ""
+    hit = shutil.which(clean)
+    if hit:
+        return hit
+
+    candidates: list[Path] = [home_dir / ".local" / "bin" / clean]
+    py_path = runtimes.get("python") or ""
+    if py_path:
+        py_parent = Path(py_path).parent
+        candidates.append(py_parent / "Scripts" / clean)
+        candidates.append(py_parent / "bin" / clean)
+
+    try:
+        user_base = Path(site.getuserbase())
+        candidates.append(user_base / "Scripts" / clean)
+        candidates.append(user_base / "bin" / clean)
+        if user_base.exists():
+            for sub in sorted(user_base.glob("Python*")):
+                candidates.append(sub / "Scripts" / clean)
+    except Exception:
+        pass
+
+    for cand in candidates:
+        if cand.exists() and cand.is_file():
+            return str(cand)
+    return ""
+
+
+def _runtime_deps_json_packages(pkg_dir: Path) -> list[str]:
+    """Return top-level package@version spec(s) from runtime/dependencies.json if present."""
+    dep_file = pkg_dir / "runtime" / "dependencies.json"
+    if not dep_file.exists():
+        return []
+    try:
+        data = json.loads(dep_file.read_text(encoding="utf-8"))
+        pkgs = data.get("packages") or []
+        if not isinstance(pkgs, list) or not pkgs:
+            return []
+        first = pkgs[0]
+        if isinstance(first, dict) and first.get("name"):
+            ver = str(first.get("version") or "").strip()
+            return [f"{first['name']}@{ver}" if ver else str(first["name"])]
+    except Exception:
+        pass
+    return []
+
+
 def _is_command_available(cmd_token: str, os_name: str, home_dir: Path, runtimes: dict[str, str]) -> tuple[bool, str]:
     resolved = materialize_path_str(cmd_token, os_name, home_dir, runtimes.get("node"), runtimes.get("python"))
     if not resolved:
@@ -282,11 +334,10 @@ def _is_command_available(cmd_token: str, os_name: str, home_dir: Path, runtimes
     if p.is_absolute():
         if p.exists():
             return True, resolved
-        # Fallback: check executable basename on PATH (e.g. mempalace-mcp)
-        base = p.name
-        hit = shutil.which(base)
+        hit = _find_local_executable(p.name, home_dir, runtimes)
         return bool(hit), hit or resolved
-    return bool(shutil.which(resolved)), resolved
+    hit = _find_local_executable(resolved, home_dir, runtimes)
+    return bool(hit), hit or resolved
 
 
 def check_dependencies(paths: SyncPaths, manifest: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -346,6 +397,16 @@ def check_dependencies(paths: SyncPaths, manifest: dict[str, Any] | None = None)
                 "name": pkg["name"],
                 "type": "python-venv",
                 "path": str(pkg_dir),
+            })
+
+        rt_specs = _runtime_deps_json_packages(pkg_dir)
+        if rt_specs and not (pkg_dir / "runtime" / "node_modules").exists():
+            missing_pkg_deps.append({
+                "kind": pkg["kind"],
+                "name": pkg["name"],
+                "type": "npm-runtime",
+                "path": str(pkg_dir / "runtime"),
+                "specs": rt_specs,
             })
 
         mcp_file = pkg_dir / "mcp_config.json"
@@ -411,8 +472,12 @@ def _rewrite_foreign_plugin_configs(paths: SyncPaths, os_name: str, runtimes: di
             continue
         if is_marketplace_plugin_entry(p_dir.name, cfg_plugins.get(p_dir.name)):
             continue
-        for fname in ("mcp_config.json", "hooks.json"):
-            fpath = p_dir / fname
+        target_files = [p_dir / "mcp_config.json", p_dir / "hooks.json"]
+        sidecars_dir = p_dir / "sidecars"
+        if sidecars_dir.exists():
+            target_files.extend(sorted(sidecars_dir.glob("*/sidecar.json")))
+
+        for fpath in target_files:
             if not fpath.exists() or fpath.stat().st_size == 0:
                 continue
             try:
@@ -421,6 +486,15 @@ def _rewrite_foreign_plugin_configs(paths: SyncPaths, os_name: str, runtimes: di
             except Exception:
                 continue
             converted = _materialize_json_commands(parsed, os_name, paths.home_dir, runtimes)
+            if fpath.name == "mcp_config.json" and isinstance(converted, dict):
+                for srv_cfg in (converted.get("mcpServers") or {}).values():
+                    if not isinstance(srv_cfg, dict):
+                        continue
+                    cmd_str = str(srv_cfg.get("command") or "")
+                    if cmd_str and Path(cmd_str).is_absolute() and not Path(cmd_str).exists():
+                        local_hit = _find_local_executable(Path(cmd_str).name, paths.home_dir, runtimes)
+                        if local_hit:
+                            srv_cfg["command"] = local_hit
             new_text = json.dumps(converted, indent=2, ensure_ascii=False) + "\n"
             if new_text != orig_text:
                 rewritten.append(str(fpath))
@@ -458,6 +532,29 @@ def install_dependencies(
                 actions.append({"target": dep["name"], "status": "blocked_no_npm"})
                 continue
             cmd = [npm_bin, "ci", "--omit=dev"] if (pkg_dir / "package-lock.json").exists() else [npm_bin, "install", "--omit=dev"]
+            if dry_run:
+                actions.append({"target": dep["name"], "status": "would_run", "command": " ".join(cmd), "cwd": str(pkg_dir)})
+            else:
+                try:
+                    res = subprocess.run(cmd, cwd=str(pkg_dir), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180, check=False, **no_window)
+                    actions.append({
+                        "target": dep["name"],
+                        "status": "installed" if res.returncode == 0 else "failed",
+                        "command": " ".join(cmd),
+                        "stderr": (res.stderr or "")[-400:],
+                    })
+                except OSError as exc:
+                    actions.append({"target": dep["name"], "status": "failed", "command": " ".join(cmd), "stderr": str(exc)})
+
+        elif dep["type"] == "npm-runtime":
+            npm_bin = runtimes.get("npm")
+            specs = [str(x) for x in (dep.get("specs") or []) if x]
+            if not npm_bin:
+                actions.append({"target": dep["name"], "status": "blocked_no_npm"})
+                continue
+            if not specs:
+                continue
+            cmd = [npm_bin, "install", "--no-save", "--no-package-lock", "--prefix", str(pkg_dir), *specs]
             if dry_run:
                 actions.append({"target": dep["name"], "status": "would_run", "command": " ".join(cmd), "cwd": str(pkg_dir)})
             else:
