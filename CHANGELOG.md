@@ -2,6 +2,11 @@
 
 All notable changes to `agy-sync` are documented in this file.
 
+## [1.8.3] - 2026-12-03
+
+### Fixed
+- **Concurrent Peer `fetch first` Recovery on Shallow Mirrors**: Replaced `git rebase`/`merge` (which failed on `--depth 1` shallow mirrors with dirty working trees) with `git fetch --depth 1` + `git reset --mixed origin/<branch>` + clean re-stage/re-commit for conversation batches, and full `ensure_git_mirror` + re-export recovery for metadata/tree pushes so peer updates (e.g. from another PC) are always preserved without rejecting local pushes.
+
 ## [1.8.2] - 2026-12-03
 
 ### Fixed

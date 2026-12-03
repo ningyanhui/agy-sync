@@ -1975,6 +1975,61 @@ class TestAgySync(unittest.TestCase):
             self.assertEqual((sk_b / "SKILL.md").read_text(encoding="utf-8"), "# Demo\nline1\ncloud line\n")
             self.assertTrue((sk_b / "remote-only.txt").exists())
 
+    def test_v183_concurrent_peer_push_shallow_recovery(self) -> None:
+        import shutil
+        from agy_sync.git_transport import _commit_and_push_batch_with_recovery
+
+        if not shutil.which("git"):
+            self.skipTest("git not available")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bare = root / "remote.git"
+            subprocess.run(["git", "init", "--bare", "--initial-branch=main", str(bare)], check=True, capture_output=True)
+
+            # Seed initial commit from peer B
+            peer_b = root / "peer_b"
+            subprocess.run(["git", "clone", str(bare), str(peer_b)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(peer_b), "checkout", "-b", "main"], check=False, capture_output=True)
+            (peer_b / "seed.txt").write_text("seed", encoding="utf-8")
+            subprocess.run(["git", "-C", str(peer_b), "add", "-A"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(peer_b), "-c", "user.name=b", "-c", "user.email=b@x", "commit", "-m", "seed"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(peer_b), "push", "-u", "origin", "main"], check=True, capture_output=True)
+
+            # Device A clones shallow (--depth 1) and also has an untracked dirty file in working tree
+            dev_a = root / "dev_a"
+            subprocess.run(["git", "clone", "--depth", "1", "--branch", "main", str(bare), str(dev_a)], check=True, capture_output=True)
+            (dev_a / "untracked_other.txt").write_text("keep-me-dirty", encoding="utf-8")
+            (dev_a / "batch_conv.txt").write_text("conv-from-a", encoding="utf-8")
+
+            # Meanwhile peer B pushes a new commit so Device A hits `fetch first`!
+            (peer_b / "peer_b_new.txt").write_text("from-anan", encoding="utf-8")
+            subprocess.run(["git", "-C", str(peer_b), "add", "-A"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(peer_b), "-c", "user.name=b", "-c", "user.email=b@x", "commit", "-m", "peer-b-advance"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(peer_b), "push", "origin", "main"], check=True, capture_output=True)
+
+            # _commit_and_push_batch_with_recovery must recover automatically and preserve BOTH files
+            pushed = _commit_and_push_batch_with_recovery(
+                dev_a,
+                "main",
+                str(bare),
+                None,
+                ["batch_conv.txt"],
+                "batch-from-a",
+            )
+            self.assertTrue(pushed)
+            self.assertEqual((dev_a / "untracked_other.txt").read_text(encoding="utf-8"), "keep-me-dirty")
+            tree_files = subprocess.run(
+                ["git", "--git-dir", str(bare), "ls-tree", "-r", "--name-only", "refs/heads/main"],
+                check=True,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            ).stdout.splitlines()
+            self.assertIn("peer_b_new.txt", tree_files)
+            self.assertIn("batch_conv.txt", tree_files)
+
 
 if __name__ == "__main__":
     unittest.main()

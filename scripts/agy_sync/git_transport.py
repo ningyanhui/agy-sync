@@ -412,6 +412,45 @@ def _push_with_rebase_recovery(
     return _run_git_network(["push", "-u", "origin", branch], mirror, repo_url, sync_config, timeout=240)
 
 
+def _is_non_fast_forward_err(res: subprocess.CompletedProcess[str]) -> bool:
+    err_low = f"{res.stderr}\n{res.stdout}".lower()
+    return any(k in err_low for k in ("non-fast-forward", "fetch first", "[rejected]"))
+
+
+def _commit_and_push_batch_with_recovery(
+    mirror: Path,
+    branch: str,
+    repo_url: str,
+    sync_config: dict[str, Any] | None,
+    rel_paths: list[str],
+    commit_msg: str,
+    retries: int = 3,
+) -> bool:
+    """Stage rel_paths, commit, and push; on shallow fetch-first conflict, reset --mixed to origin and retry."""
+    last_err = ""
+    for attempt in range(max(1, retries)):
+        _stage_paths_safely(mirror, rel_paths)
+        if _run_git(["diff", "--cached", "--quiet"], mirror).returncode == 0:
+            return False
+        cm_res = _run_git(
+            ["-c", "user.name=agy-sync", "-c", "user.email=agy-sync@local", "commit", "-m", commit_msg],
+            mirror,
+        )
+        if cm_res.returncode != 0:
+            raise RuntimeError(f"git commit failed: {cm_res.stderr.strip() or cm_res.stdout.strip()}")
+        push_res = _run_git_network(["push", "-u", "origin", branch], mirror, repo_url, sync_config, timeout=240)
+        if push_res.returncode == 0:
+            return True
+        last_err = push_res.stderr.strip() or push_res.stdout.strip()
+        if not _is_non_fast_forward_err(push_res) or attempt + 1 >= retries:
+            raise RuntimeError(f"git push failed: {last_err}")
+        fetch_res = _run_git_network(["fetch", "--depth", "1", "origin", branch], mirror, repo_url, sync_config, timeout=180)
+        if fetch_res.returncode != 0:
+            raise RuntimeError(f"git push failed: {last_err}")
+        _run_git(["reset", "--mixed", f"origin/{branch}"], mirror, timeout=60)
+    raise RuntimeError(f"git push failed: {last_err}")
+
+
 def run_git_repo_sync(
     paths: SyncPaths,
     sync_config: dict[str, Any],
@@ -608,28 +647,26 @@ def _run_git_repo_sync_locked(
                 detail=f"Pushing conversations batch {idx}/{total_batches} ({batch_mb:.1f} MB)...",
             )
             rel_paths = [u.relative_to(mirror).as_posix() for u in batch]
-            _stage_paths_safely(mirror, rel_paths)
-            if _run_git(["diff", "--cached", "--quiet"], mirror).returncode == 0:
-                continue
-            cm_b = _run_git(
-                ["-c", "user.name=agy-sync", "-c", "user.email=agy-sync@local", "commit", "-m", f"sync({dev_id}): conversations batch {idx}/{total_batches}"],
+            if _commit_and_push_batch_with_recovery(
                 mirror,
-            )
-            if cm_b.returncode != 0:
-                raise RuntimeError(f"git commit batch {idx} failed: {cm_b.stderr.strip() or cm_b.stdout.strip()}")
-            push_b = _push_with_rebase_recovery(mirror, branch, repo_url, sync_config)
-            if push_b.returncode != 0:
-                raise RuntimeError(f"git push batch {idx}/{total_batches} failed: {push_b.stderr.strip() or push_b.stdout.strip()}")
-            _checkpoint_remote_oid(paths, sync_config, mirror)
+                branch,
+                repo_url,
+                sync_config,
+                rel_paths,
+                f"sync({dev_id}): conversations batch {idx}/{total_batches}",
+            ):
+                _checkpoint_remote_oid(paths, sync_config, mirror)
 
         _run_git(["reflog", "expire", "--expire=now", "--all"], mirror, timeout=60)
         _run_git(["gc", "--prune=now"], mirror, timeout=180)
     else:
-        st_res = _run_git(["status", "--porcelain", "-uall"], mirror)
-        if st_res.stdout.strip():
+        def _split_dirty_status() -> tuple[list[str], set[Path]]:
+            st_res = _run_git(["status", "--porcelain", "-uall"], mirror)
+            d_non: list[str] = []
+            d_conv: set[Path] = set()
+            if not st_res.stdout.strip():
+                return d_non, d_conv
             conv_prefix = f"{root_name}/conversations/"
-            dirty_non_conv: list[str] = []
-            dirty_conv_units: set[Path] = set()
             for line in st_res.stdout.splitlines():
                 if len(line) < 4:
                     continue
@@ -639,56 +676,63 @@ def _run_git_repo_sync_locked(
                 if rel_p.startswith(conv_prefix):
                     parts = rel_p[len(conv_prefix):].split("/")
                     if len(parts) >= 2:
-                        dirty_conv_units.add(sync_root / "conversations" / parts[0] / parts[1])
+                        d_conv.add(sync_root / "conversations" / parts[0] / parts[1])
                     elif parts and parts[0]:
-                        dirty_conv_units.add(sync_root / "conversations" / parts[0])
+                        d_conv.add(sync_root / "conversations" / parts[0])
                 else:
-                    dirty_non_conv.append(rel_p)
+                    d_non.append(rel_p)
+            return d_non, d_conv
 
-            if dirty_non_conv:
-                _stage_paths_safely(mirror, dirty_non_conv)
-                if _run_git(["diff", "--cached", "--quiet"], mirror).returncode != 0:
-                    cm_res = _run_git(
-                        ["-c", "user.name=agy-sync", "-c", "user.email=agy-sync@local", "commit", "-m", f"sync({dev_id}): {utc_now_iso()}"],
-                        mirror,
-                    )
-                    if cm_res.returncode == 0:
-                        push_res = _push_with_rebase_recovery(mirror, branch, repo_url, sync_config)
-                        if push_res.returncode != 0:
-                            raise RuntimeError(f"git push failed: {push_res.stderr.strip() or push_res.stdout.strip()}")
-                        _checkpoint_remote_oid(paths, sync_config, mirror)
-                        pushed = True
+        dirty_non_conv, dirty_conv_units = _split_dirty_status()
+        for attempt in range(3):
+            if not dirty_non_conv:
+                break
+            _stage_paths_safely(mirror, dirty_non_conv)
+            if _run_git(["diff", "--cached", "--quiet"], mirror).returncode == 0:
+                break
+            cm_res = _run_git(
+                ["-c", "user.name=agy-sync", "-c", "user.email=agy-sync@local", "commit", "-m", f"sync({dev_id}): {utc_now_iso()}"],
+                mirror,
+            )
+            if cm_res.returncode != 0:
+                break
+            push_res = _run_git_network(["push", "-u", "origin", branch], mirror, repo_url, sync_config, timeout=240)
+            if push_res.returncode == 0:
+                _checkpoint_remote_oid(paths, sync_config, mirror)
+                pushed = True
+                break
+            if not _is_non_fast_forward_err(push_res) or attempt >= 2:
+                raise RuntimeError(f"git push failed: {push_res.stderr.strip() or push_res.stdout.strip()}")
+            mirror, remote_oid = ensure_git_mirror(paths, repo_url, branch=branch, sync_config=sync_config)
+            export_res = export_unpacked_tree_for_git(paths, sync_config, sync_root, target_modules=target_modules)
+            dirty_non_conv, dirty_conv_units = _split_dirty_status()
 
-            if dirty_conv_units:
-                unit_sizes = [
-                    (u, _dir_size_bytes(u))
-                    for u in sorted(dirty_conv_units, key=lambda p: p.as_posix())
-                    if u.is_file() or (u.is_dir() and any(f.is_file() for f in u.rglob("*")))
-                ]
-                batches = _group_units_into_batches(unit_sizes, batch_bytes)
-                total_batches = len(batches)
-                for idx, batch in enumerate(batches, 1):
-                    batch_mb = sum(_dir_size_bytes(u) for u in batch) / (1024 * 1024)
-                    pct = min(97, 85 + int(12 * idx / max(1, total_batches)))
-                    update_progress(
-                        paths,
-                        stage="upload_push",
-                        percent=pct,
-                        detail=f"Pushing conversations batch {idx}/{total_batches} ({batch_mb:.1f} MB)...",
-                    )
-                    rel_paths = [u.relative_to(mirror).as_posix() for u in batch]
-                    _stage_paths_safely(mirror, rel_paths)
-                    if _run_git(["diff", "--cached", "--quiet"], mirror).returncode == 0:
-                        continue
-                    cm_b = _run_git(
-                        ["-c", "user.name=agy-sync", "-c", "user.email=agy-sync@local", "commit", "-m", f"sync({dev_id}): conversations batch {idx}/{total_batches}"],
-                        mirror,
-                    )
-                    if cm_b.returncode != 0:
-                        raise RuntimeError(f"git commit batch {idx} failed: {cm_b.stderr.strip() or cm_b.stdout.strip()}")
-                    push_b = _push_with_rebase_recovery(mirror, branch, repo_url, sync_config)
-                    if push_b.returncode != 0:
-                        raise RuntimeError(f"git push batch {idx}/{total_batches} failed: {push_b.stderr.strip() or push_b.stdout.strip()}")
+        if dirty_conv_units:
+            unit_sizes = [
+                (u, _dir_size_bytes(u))
+                for u in sorted(dirty_conv_units, key=lambda p: p.as_posix())
+                if u.is_file() or (u.is_dir() and any(f.is_file() for f in u.rglob("*")))
+            ]
+            batches = _group_units_into_batches(unit_sizes, batch_bytes)
+            total_batches = len(batches)
+            for idx, batch in enumerate(batches, 1):
+                batch_mb = sum(_dir_size_bytes(u) for u in batch) / (1024 * 1024)
+                pct = min(97, 85 + int(12 * idx / max(1, total_batches)))
+                update_progress(
+                    paths,
+                    stage="upload_push",
+                    percent=pct,
+                    detail=f"Pushing conversations batch {idx}/{total_batches} ({batch_mb:.1f} MB)...",
+                )
+                rel_paths = [u.relative_to(mirror).as_posix() for u in batch]
+                if _commit_and_push_batch_with_recovery(
+                    mirror,
+                    branch,
+                    repo_url,
+                    sync_config,
+                    rel_paths,
+                    f"sync({dev_id}): conversations batch {idx}/{total_batches}",
+                ):
                     _checkpoint_remote_oid(paths, sync_config, mirror)
                     pushed = True
 
