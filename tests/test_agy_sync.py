@@ -2030,6 +2030,38 @@ class TestAgySync(unittest.TestCase):
             self.assertIn("peer_b_new.txt", tree_files)
             self.assertIn("batch_conv.txt", tree_files)
 
+    def test_v184_panel_batch_actions_and_cross_os_exec_basename(self) -> None:
+        from agy_sync.deps_provisioner import _any_os_basename, _is_any_os_abs_path
+
+        self.assertTrue(_is_any_os_abs_path(r"D:\OtherUser\.local\bin\my-custom-mcp.exe"))
+        self.assertTrue(_is_any_os_abs_path("/usr/local/bin/tool"))
+        self.assertFalse(_is_any_os_abs_path("npx"))
+        self.assertEqual(_any_os_basename(r"D:\OtherUser\.local\bin\my-custom-mcp.exe"), "my-custom-mcp.exe")
+
+        with tempfile.TemporaryDirectory() as td:
+            paths = SyncPaths.discover(home_dir=Path(td) / "home")
+            st = panel_dispatch(
+                "batch_actions",
+                {
+                    "ops": [
+                        {"action": "configure", "payload": {"autoSyncEnabled": False, "modules": {"memories": False}}},
+                        {"action": "toggle_global_conversation", "payload": {"conversationId": "conv-1", "selected": True}},
+                        {"action": "toggle_global_conversation", "payload": {"conversationId": "conv-2", "selected": True}},
+                        {"action": "toggle_item", "payload": {"itemKey": "agents-skill:sk-a", "excluded": True}},
+                        {"action": "toggle_project", "payload": {"canonicalProjectId": "git:demo", "excluded": True}},
+                    ]
+                },
+                paths=paths,
+            )
+            self.assertTrue(st["ok"])
+            self.assertEqual(st["actionResult"]["appliedCount"], 5)
+            cfg = load_sync_config(paths)
+            self.assertFalse(cfg["autoSyncEnabled"])
+            self.assertFalse(cfg["modules"]["memories"])
+            self.assertEqual(cfg["selectedGlobalConversations"], ["conv-1", "conv-2"])
+            self.assertIn("agents-skill:sk-a", cfg["excludedItems"]["skills"])
+            self.assertIn("git:demo", cfg["excludedProjects"])
+
 
 if __name__ == "__main__":
     unittest.main()

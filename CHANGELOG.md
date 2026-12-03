@@ -2,6 +2,14 @@
 
 All notable changes to `agy-sync` are documented in this file.
 
+## [1.8.4] - 2026-12-03
+
+### Fixed
+- **MCP App Rate Limits (`too many tools to call`) & Toggle Snap-Backs**:
+  - Added backend `batch_actions` endpoint (`panel_bridge.py` + `main.mjs` write serialization) to coalesce multiple config/item/project/conversation/secrets toggles into a single atomic save & state rebuild.
+  - Serialized frontend RPC calls in `app.js` with automatic rate-limit backoff/retry, 350ms toggle debouncing with `mutationEpoch` stale-render protection, and chained `setTimeout` progress polling (3000ms in MCP App mode, yielding to pending user toggles).
+- **macOS CI Cross-OS Executable Path Resolution**: Added `_is_any_os_abs_path` and `_any_os_basename` in `deps_provisioner.py` so Windows drive paths (`D:\...\tool.exe`) are rewritten cleanly on macOS/Linux.
+
 ## [1.8.3] - 2026-12-03
 
 ### Fixed

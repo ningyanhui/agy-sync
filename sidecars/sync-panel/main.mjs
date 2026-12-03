@@ -90,9 +90,22 @@ app.api('/logo.svg', () => new Response(
   { status: 200, headers: { 'Content-Type': 'image/svg+xml; charset=utf-8' } }
 ), 'GET');
 
+const READ_ONLY_ACTIONS = new Set(['state', 'sync_progress', 'deps_check', 'diff_item', 'diff_pending']);
+let writeChain = Promise.resolve();
+
+function queuedBridge(action, payload = {}) {
+  if (READ_ONLY_ACTIONS.has(action)) {
+    return callBridge(action, payload);
+  }
+  const next = writeChain.then(() => callBridge(action, payload), () => callBridge(action, payload));
+  writeChain = next.catch(() => {});
+  return next;
+}
+
 for (const [route, action] of [
   ['/api/state', 'state'],
   ['/api/configure', 'configure'],
+  ['/api/batch-actions', 'batch_actions'],
   ['/api/toggle-item', 'toggle_item'],
   ['/api/toggle-items-batch', 'toggle_items_batch'],
   ['/api/resolve-item', 'resolve_item'],
@@ -126,9 +139,9 @@ for (const [route, action] of [
   ['/api/diff-item', 'diff_item'],
   ['/api/diff-pending', 'diff_pending'],
 ]) {
-  app.api(route, async (data = {}) => await callBridge(action, data), 'POST');
+  app.api(route, async (data = {}) => await queuedBridge(action, data), 'POST');
   if (route === '/api/state' || route === '/api/deps-check' || route === '/api/sync-progress') {
-    app.api(route, async (data = {}) => await callBridge(action, data), 'GET');
+    app.api(route, async (data = {}) => await queuedBridge(action, data), 'GET');
   }
 }
 

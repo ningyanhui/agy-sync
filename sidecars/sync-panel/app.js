@@ -332,6 +332,7 @@ const I18N = {
 const ROUTE_TO_ACTION = {
   '/api/state': 'state',
   '/api/configure': 'configure',
+  '/api/batch-actions': 'batch_actions',
   '/api/toggle-item': 'toggle_item',
   '/api/toggle-items-batch': 'toggle_items_batch',
   '/api/resolve-item': 'resolve_item',
@@ -357,7 +358,6 @@ const ROUTE_TO_ACTION = {
   '/api/remove-secret-file': 'remove_secret_file',
   '/api/add-secret-env': 'add_secret_env',
   '/api/set-secrets-passphrase': 'set_secrets_passphrase',
-  '/api/sync-now': 'sync_now',
   '/api/deps-check': 'deps_check',
   '/api/deps-install': 'deps_install',
   '/api/rollback': 'rollback',
@@ -402,8 +402,20 @@ function applyStaticI18n() {
   });
 }
 
-async function api(url, body = null) {
-  if (typeof window.__AGY_MCP_APP_CALL__ === 'function') {
+const IS_MCP_APP = typeof window.__AGY_MCP_APP_CALL__ === 'function';
+let rpcChain = Promise.resolve();
+let pendingOps = [];
+let flushTimer = null;
+let mutationEpoch = 0;
+let inFlightMutations = 0;
+let lastToggleToast = '';
+
+function isRateLimitError(err) {
+  return /too many|rate.?limit/i.test(String(err?.message || err || ''));
+}
+
+async function rawApiCall(url, body = null) {
+  if (IS_MCP_APP || typeof window.__AGY_MCP_APP_CALL__ === 'function') {
     const action = ROUTE_TO_ACTION[url] || 'state';
     const data = await window.__AGY_MCP_APP_CALL__(action, body || {});
     if (!data || data.ok === false) {
@@ -421,6 +433,61 @@ async function api(url, body = null) {
     throw new Error(data.error || `Request failed (${res.status})`);
   }
   return data;
+}
+
+async function api(url, body = null) {
+  const exec = async () => {
+    const delays = [1400, 2800];
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await rawApiCall(url, body);
+      } catch (err) {
+        if (!isRateLimitError(err) || attempt >= delays.length) {
+          throw err;
+        }
+        await new Promise((r) => setTimeout(r, delays[attempt]));
+      }
+    }
+  };
+  const task = rpcChain.then(exec, exec);
+  rpcChain = task.catch(() => {});
+  return task;
+}
+
+function updateSwitchLabelNear(inputEl, checked) {
+  const lbl = inputEl?.closest?.('.switch-wrap')?.querySelector('.switch-label');
+  if (lbl) lbl.textContent = checked ? t('participateSync') : t('localOnlySwitch');
+}
+
+function queueConfigOp(action, payload, toastMsg = '') {
+  mutationEpoch += 1;
+  pendingOps.push({ action, payload });
+  if (toastMsg) lastToggleToast = toastMsg;
+  clearTimeout(flushTimer);
+  flushTimer = setTimeout(flushPendingOps, 350);
+}
+
+async function flushPendingOps() {
+  if (!pendingOps.length) return;
+  const ops = pendingOps.splice(0, pendingOps.length);
+  const sentEpoch = mutationEpoch;
+  const toastMsg = lastToggleToast;
+  lastToggleToast = '';
+  inFlightMutations += 1;
+  try {
+    const next = await api('/api/batch-actions', { ops });
+    if (mutationEpoch === sentEpoch && pendingOps.length === 0) {
+      renderState(next);
+      if (toastMsg) showToast(toastMsg);
+    }
+  } catch (e) {
+    showToast(e.message);
+    if (currentState && pendingOps.length === 0 && mutationEpoch === sentEpoch) {
+      renderState(currentState);
+    }
+  } finally {
+    inFlightMutations = Math.max(0, inFlightMutations - 1);
+  }
 }
 
 function showToast(msg) {
@@ -510,14 +577,13 @@ function renderState(state) {
   }).join('');
 
   modBox.querySelectorAll('input[data-module]').forEach((input) => {
-    input.addEventListener('change', async () => {
-      try {
-        const next = await api('/api/configure', { modules: { [input.dataset.module]: input.checked } });
-        renderState(next);
-        showToast(lang === 'zh' ? '模块开关已保存' : 'Module toggle saved');
-      } catch (e) {
-        showToast(e.message);
-      }
+    input.addEventListener('change', () => {
+      updateSwitchLabelNear(input, input.checked);
+      queueConfigOp(
+        'configure',
+        { modules: { [input.dataset.module]: input.checked } },
+        lang === 'zh' ? '模块开关已保存' : 'Module toggle saved',
+      );
     });
   });
 
@@ -628,14 +694,13 @@ function renderSecrets(state) {
         }).join('');
 
     el.querySelectorAll('input[data-secret-file-toggle]').forEach((inp) => {
-      inp.addEventListener('change', async () => {
-        try {
-          const next = await api('/api/toggle-secret-file', { fileId: inp.dataset.secretFileToggle, allowed: inp.checked });
-          renderState(next);
-          showToast(inp.checked ? t('participateSync') : t('localOnlySwitch'));
-        } catch (e) {
-          showToast(e.message);
-        }
+      inp.addEventListener('change', () => {
+        updateSwitchLabelNear(inp, inp.checked);
+        queueConfigOp(
+          'toggle_secret_file',
+          { fileId: inp.dataset.secretFileToggle, allowed: inp.checked },
+          inp.checked ? t('participateSync') : t('localOnlySwitch'),
+        );
       });
     });
 
@@ -682,14 +747,13 @@ function renderSecrets(state) {
         `).join('');
 
     envEl.querySelectorAll('input[data-secret-env-toggle]').forEach((inp) => {
-      inp.addEventListener('change', async () => {
-        try {
-          const next = await api('/api/toggle-secret-env', { name: inp.dataset.secretEnvToggle, allowed: inp.checked });
-          renderState(next);
-          showToast(inp.checked ? t('participateSync') : t('localOnlySwitch'));
-        } catch (e) {
-          showToast(e.message);
-        }
+      inp.addEventListener('change', () => {
+        updateSwitchLabelNear(inp, inp.checked);
+        queueConfigOp(
+          'toggle_secret_env',
+          { name: inp.dataset.secretEnvToggle, allowed: inp.checked },
+          inp.checked ? t('participateSync') : t('localOnlySwitch'),
+        );
       });
     });
   }
@@ -955,7 +1019,7 @@ let syncProgressTimer = null;
 
 function stopProgressPolling() {
   if (syncProgressTimer) {
-    clearInterval(syncProgressTimer);
+    clearTimeout(syncProgressTimer);
     syncProgressTimer = null;
   }
 }
@@ -1038,14 +1102,23 @@ function renderProgressCard(progress) {
 
 function startProgressPolling() {
   if (syncProgressTimer) return;
-  syncProgressTimer = setInterval(async () => {
+  const baseDelay = IS_MCP_APP ? 3000 : 1200;
+  const tick = async () => {
+    if (!syncProgressTimer) return;
+    if (pendingOps.length > 0 || inFlightMutations > 0) {
+      syncProgressTimer = setTimeout(tick, baseDelay);
+      return;
+    }
+    let nextDelay = baseDelay;
     try {
       const res = await api('/api/sync-progress');
       const prog = res?.progress;
       renderProgressCard(prog);
       if (!prog?.running) {
         stopProgressPolling();
-        await loadAll();
+        if (pendingOps.length === 0 && inFlightMutations === 0) {
+          await loadAll();
+        }
         const zh = activeLang() === 'zh';
         const secRes = prog?.summary?.pull?.secrets;
         if (prog?.error) {
@@ -1059,9 +1132,16 @@ function startProgressPolling() {
         } else if (prog?.stage === 'done') {
           showToast(zh ? '双向同步已完成' : 'Sync completed');
         }
+        return;
       }
-    } catch {}
-  }, 600);
+    } catch (err) {
+      if (isRateLimitError(err)) nextDelay = 6000;
+    }
+    if (syncProgressTimer) {
+      syncProgressTimer = setTimeout(tick, nextDelay);
+    }
+  };
+  syncProgressTimer = setTimeout(tick, baseDelay);
 }
 
 function renderReconcile(rec) {
@@ -1304,17 +1384,13 @@ function renderReconcile(rec) {
     });
 
     listEl.querySelectorAll('input[data-item-toggle]').forEach((inp) => {
-      inp.addEventListener('change', async () => {
-        try {
-          const next = await api('/api/toggle-item', {
-            itemKey: inp.dataset.itemToggle,
-            excluded: !inp.checked,
-          });
-          renderState(next);
-          showToast(inp.checked ? t('participateSync') : t('localOnlySwitch'));
-        } catch (e) {
-          showToast(e.message);
-        }
+      inp.addEventListener('change', () => {
+        updateSwitchLabelNear(inp, inp.checked);
+        queueConfigOp(
+          'toggle_item',
+          { itemKey: inp.dataset.itemToggle, excluded: !inp.checked },
+          inp.checked ? t('participateSync') : t('localOnlySwitch'),
+        );
       });
     });
   };
@@ -1440,17 +1516,13 @@ function renderProjects(state) {
       }).join('');
 
   document.querySelectorAll('input[data-project-toggle]').forEach((inp) => {
-    inp.addEventListener('change', async () => {
-      try {
-        const next = await api('/api/toggle-project', {
-          canonicalProjectId: inp.dataset.projectToggle,
-          excluded: !inp.checked,
-        });
-        renderState(next);
-        showToast(inp.checked ? t('participateSync') : t('localOnlySwitch'));
-      } catch (e) {
-        showToast(e.message);
-      }
+    inp.addEventListener('change', () => {
+      updateSwitchLabelNear(inp, inp.checked);
+      queueConfigOp(
+        'toggle_project',
+        { canonicalProjectId: inp.dataset.projectToggle, excluded: !inp.checked },
+        inp.checked ? t('participateSync') : t('localOnlySwitch'),
+      );
     });
   });
 
@@ -1568,17 +1640,13 @@ function renderGlobalConversations(state) {
       }).join('');
 
   listEl.querySelectorAll('input[data-global-conv-toggle]').forEach((inp) => {
-    inp.addEventListener('change', async () => {
-      try {
-        const next = await api('/api/toggle-global-conversation', {
-          conversationId: inp.dataset.globalConvToggle,
-          selected: inp.checked,
-        });
-        renderState(next);
-        showToast(inp.checked ? t('participateSync') : t('localOnlySwitch'));
-      } catch (e) {
-        showToast(e.message);
-      }
+    inp.addEventListener('change', () => {
+      updateSwitchLabelNear(inp, inp.checked);
+      queueConfigOp(
+        'toggle_global_conversation',
+        { conversationId: inp.dataset.globalConvToggle, selected: inp.checked },
+        inp.checked ? t('participateSync') : t('localOnlySwitch'),
+      );
     });
   });
 
@@ -1697,13 +1765,8 @@ document.getElementById('langToggleBtn').addEventListener('click', async () => {
   }
 });
 
-document.getElementById('masterToggle').addEventListener('change', async (e) => {
-  try {
-    const next = await api('/api/configure', { syncEnabled: e.target.checked });
-    renderState(next);
-  } catch (err) {
-    showToast(err.message);
-  }
+document.getElementById('masterToggle').addEventListener('change', (e) => {
+  queueConfigOp('configure', { syncEnabled: e.target.checked });
 });
 
 document.getElementById('transportSelect').addEventListener('change', (e) => {
@@ -1726,17 +1789,15 @@ document.getElementById('createGhRepoBtn')?.addEventListener('click', async () =
   }
 });
 
-document.getElementById('autoSyncToggle')?.addEventListener('change', async (e) => {
+document.getElementById('autoSyncToggle')?.addEventListener('change', (e) => {
   const zh = activeLang() === 'zh';
-  try {
-    const next = await api('/api/configure', { autoSyncEnabled: e.target.checked });
-    renderState(next);
-    showToast(e.target.checked
+  queueConfigOp(
+    'configure',
+    { autoSyncEnabled: e.target.checked },
+    e.target.checked
       ? (zh ? '已开启定时自动检查' : 'Scheduled auto-check enabled')
-      : (zh ? '已关闭定时自动检查（零后台流量）' : 'Scheduled auto-check disabled (zero background traffic)'));
-  } catch (err) {
-    showToast(err.message);
-  }
+      : (zh ? '已关闭定时自动检查（零后台流量）' : 'Scheduled auto-check disabled (zero background traffic)'),
+  );
 });
 
 document.getElementById('saveTransportBtn').addEventListener('click', async () => {
@@ -1870,14 +1931,12 @@ document.querySelectorAll('[data-sync-dir]').forEach((btn) => {
 
 document.getElementById('refreshBtn').addEventListener('click', loadAll);
 
-document.getElementById('secretsModuleToggle')?.addEventListener('change', async (e) => {
-  try {
-    const next = await api('/api/configure', { modules: { secrets: e.target.checked } });
-    renderState(next);
-    showToast(activeLang() === 'zh' ? '已更新密钥同步开关' : 'Updated secrets sync toggle');
-  } catch (err) {
-    showToast(err.message);
-  }
+document.getElementById('secretsModuleToggle')?.addEventListener('change', (e) => {
+  queueConfigOp(
+    'configure',
+    { modules: { secrets: e.target.checked } },
+    activeLang() === 'zh' ? '已更新密钥同步开关' : 'Updated secrets sync toggle',
+  );
 });
 
 document.getElementById('savePassphraseBtn')?.addEventListener('click', async () => {

@@ -191,12 +191,179 @@ def _trigger_sync_conversation(prompt: str) -> dict[str, Any]:
         return {"triggered": False, "error": str(exc)}
 
 
+def _item_bucket(key: str) -> str:
+    if key.startswith(("agents-skill:", "config-skill:")):
+        return "skills"
+    if key.startswith(("custom-plugin:", "marketplace-plugin:")):
+        return "plugins"
+    return "rules"
+
+
+def _apply_config_op(cfg: dict[str, Any], action: str, args: dict[str, Any]) -> bool:
+    """Apply a single config toggle/update op in memory on cfg without saving or scanning."""
+    if action == "configure":
+        for key in (
+            "syncEnabled",
+            "autoSyncEnabled",
+            "transport",
+            "driveFolderPath",
+            "gitRepoUrl",
+            "gitBranch",
+            "gitProxyUrl",
+            "driveRootFolderId",
+            "driveRootName",
+            "gdriveAccount",
+            "pullIntervalMinutes",
+            "uiLanguage",
+            "ignorePatterns",
+        ):
+            if key in args and args[key] is not None:
+                cfg[key] = args[key]
+        if "modules" in args and isinstance(args["modules"], dict):
+            mods = dict(cfg.get("modules") or {})
+            for mk, mv in args["modules"].items():
+                mods[mk] = bool(mv)
+            cfg["modules"] = mods
+        return True
+
+    if action == "toggle_item":
+        key = str(args.get("itemKey") or "").strip()
+        if not key:
+            return False
+        excluded = bool(args.get("excluded", False))
+        exc = dict(cfg.get("excludedItems") or {"skills": [], "plugins": [], "rules": []})
+        bucket = _item_bucket(key)
+        cur = list(exc.get(bucket) or [])
+        if excluded and key not in cur:
+            cur.append(key)
+        elif not excluded and key in cur:
+            cur.remove(key)
+        exc[bucket] = sorted(set(cur))
+        cfg["excludedItems"] = exc
+        return True
+
+    if action == "toggle_items_batch":
+        keys = [str(k) for k in (args.get("itemKeys") or []) if k]
+        excluded = bool(args.get("excluded", False))
+        exc = dict(cfg.get("excludedItems") or {"skills": [], "plugins": [], "rules": []})
+        for key in keys:
+            bucket = _item_bucket(key)
+            cur = list(exc.get(bucket) or [])
+            if excluded and key not in cur:
+                cur.append(key)
+            elif not excluded and key in cur:
+                cur.remove(key)
+            exc[bucket] = sorted(set(cur))
+        cfg["excludedItems"] = exc
+        return True
+
+    if action == "toggle_project":
+        cid = str(args.get("canonicalProjectId") or "").strip()
+        if not cid:
+            return False
+        excluded = bool(args.get("excluded", False))
+        exc = list(cfg.get("excludedProjects") or [])
+        if excluded and cid not in exc:
+            exc.append(cid)
+        elif not excluded and cid in exc:
+            exc.remove(cid)
+        cfg["excludedProjects"] = sorted(set(exc))
+        return True
+
+    if action == "toggle_global_conversation":
+        cid = str(args.get("conversationId") or "").strip()
+        if not cid:
+            return False
+        selected = bool(args.get("selected", True))
+        sel = {str(x) for x in (cfg.get("selectedGlobalConversations") or []) if x}
+        exc = {str(x) for x in (cfg.get("excludedGlobalConversations") or []) if x}
+        pdel = {str(x) for x in (cfg.get("pendingRemoteConvDeletes") or []) if x}
+        if selected:
+            sel.add(cid)
+            exc.discard(cid)
+            pdel.discard(cid)
+        else:
+            sel.discard(cid)
+            exc.add(cid)
+        cfg["selectedGlobalConversations"] = sorted(sel)
+        cfg["excludedGlobalConversations"] = sorted(exc)
+        cfg["pendingRemoteConvDeletes"] = sorted(pdel)
+        return True
+
+    if action == "toggle_global_conversations_batch":
+        cids = [str(x).strip() for x in (args.get("conversationIds") or []) if str(x).strip()]
+        selected = bool(args.get("selected", True))
+        sel = {str(x) for x in (cfg.get("selectedGlobalConversations") or []) if x}
+        exc = {str(x) for x in (cfg.get("excludedGlobalConversations") or []) if x}
+        pdel = {str(x) for x in (cfg.get("pendingRemoteConvDeletes") or []) if x}
+        for cid in cids:
+            if selected:
+                sel.add(cid)
+                exc.discard(cid)
+                pdel.discard(cid)
+            else:
+                sel.discard(cid)
+                exc.add(cid)
+        cfg["selectedGlobalConversations"] = sorted(sel)
+        cfg["excludedGlobalConversations"] = sorted(exc)
+        cfg["pendingRemoteConvDeletes"] = sorted(pdel)
+        return True
+
+    if action == "toggle_secret_file":
+        fid = str(args.get("fileId") or "").strip()
+        if not fid:
+            return False
+        allowed = bool(args.get("allowed", False))
+        sec = dict(cfg.get("secrets") or {"allowedFiles": [], "allowedEnvVars": [], "customFiles": []})
+        cur = set(str(x) for x in (sec.get("allowedFiles") or []) if x)
+        if allowed:
+            cur.add(fid)
+        else:
+            cur.discard(fid)
+        sec["allowedFiles"] = sorted(cur)
+        cfg["secrets"] = sec
+        return True
+
+    if action == "toggle_secret_env":
+        name = str(args.get("name") or "").strip()
+        if not name:
+            return False
+        allowed = bool(args.get("allowed", False))
+        sec = dict(cfg.get("secrets") or {"allowedFiles": [], "allowedEnvVars": [], "customFiles": []})
+        cur = set(str(x) for x in (sec.get("allowedEnvVars") or []) if x)
+        if allowed:
+            cur.add(name)
+        else:
+            cur.discard(name)
+        sec["allowedEnvVars"] = sorted(cur)
+        cfg["secrets"] = sec
+        return True
+
+    return False
+
+
 def dispatch(action: str, args: dict[str, Any], paths: SyncPaths | None = None) -> dict[str, Any]:
     paths = paths or SyncPaths.discover()
     cfg = load_sync_config(paths)
 
     if action == "state":
         return _build_state(paths)
+
+    if action == "batch_actions":
+        ops = args.get("ops") or []
+        if not isinstance(ops, list):
+            return {"ok": False, "error": "ops must be a list"}
+        applied = 0
+        for op in ops:
+            if isinstance(op, dict):
+                op_action = str(op.get("action") or "")
+                op_payload = op.get("payload") if isinstance(op.get("payload"), dict) else {}
+                if _apply_config_op(cfg, op_action, op_payload):
+                    applied += 1
+        save_sync_config(paths, cfg)
+        state = _build_state(paths)
+        state["actionResult"] = {"ok": True, "appliedCount": applied}
+        return state
 
     if action == "configure":
         for key in (

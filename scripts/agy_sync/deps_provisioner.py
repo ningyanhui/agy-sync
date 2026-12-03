@@ -324,17 +324,31 @@ def _runtime_deps_json_packages(pkg_dir: Path) -> list[str]:
     return []
 
 
+def _is_any_os_abs_path(p: str) -> bool:
+    s = str(p or "").strip()
+    if not s:
+        return False
+    return Path(s).is_absolute() or bool(re.match(r"^[A-Za-z]:[/\\]", s)) or s.startswith("/")
+
+
+def _any_os_basename(p: str) -> str:
+    s = str(p or "").strip().rstrip("/\\")
+    if not s:
+        return ""
+    return re.split(r"[/\\]", s)[-1]
+
+
 def _is_command_available(cmd_token: str, os_name: str, home_dir: Path, runtimes: dict[str, str]) -> tuple[bool, str]:
     resolved = materialize_path_str(cmd_token, os_name, home_dir, runtimes.get("node"), runtimes.get("python"))
     if not resolved:
         return True, ""
     if resolved in ("node", "python", "python3", "npx", "uv", "uvx", "git"):
         return bool(runtimes.get(resolved) or shutil.which(resolved)), resolved
-    p = Path(resolved)
-    if p.is_absolute():
+    if _is_any_os_abs_path(resolved):
+        p = Path(resolved)
         if p.exists():
             return True, resolved
-        hit = _find_local_executable(p.name, home_dir, runtimes)
+        hit = _find_local_executable(_any_os_basename(resolved), home_dir, runtimes)
         return bool(hit), hit or resolved
     hit = _find_local_executable(resolved, home_dir, runtimes)
     return bool(hit), hit or resolved
@@ -491,8 +505,8 @@ def _rewrite_foreign_plugin_configs(paths: SyncPaths, os_name: str, runtimes: di
                     if not isinstance(srv_cfg, dict):
                         continue
                     cmd_str = str(srv_cfg.get("command") or "")
-                    if cmd_str and Path(cmd_str).is_absolute() and not Path(cmd_str).exists():
-                        local_hit = _find_local_executable(Path(cmd_str).name, paths.home_dir, runtimes)
+                    if cmd_str and _is_any_os_abs_path(cmd_str) and not Path(cmd_str).exists():
+                        local_hit = _find_local_executable(_any_os_basename(cmd_str), paths.home_dir, runtimes)
                         if local_hit:
                             srv_cfg["command"] = local_hit
             new_text = json.dumps(converted, indent=2, ensure_ascii=False) + "\n"
