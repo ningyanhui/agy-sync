@@ -539,6 +539,8 @@ def run_git_repo_sync(
             add_b = _run_git(["add", "-A", "--", *rel_paths], mirror)
             if add_b.returncode != 0:
                 raise RuntimeError(f"git add batch {idx} failed: {add_b.stderr.strip()}")
+            if _run_git(["diff", "--cached", "--quiet"], mirror).returncode == 0:
+                continue
             cm_b = _run_git(
                 ["-c", "user.name=agy-sync", "-c", "user.email=agy-sync@local", "commit", "-m", f"sync({dev_id}): conversations batch {idx}/{total_batches}"],
                 mirror,
@@ -601,6 +603,8 @@ def run_git_repo_sync(
                     )
                     rel_paths = [u.relative_to(mirror).as_posix() for u in batch]
                     _run_git(["add", "-A", "--", *rel_paths], mirror)
+                    if _run_git(["diff", "--cached", "--quiet"], mirror).returncode == 0:
+                        continue
                     cm_b = _run_git(
                         ["-c", "user.name=agy-sync", "-c", "user.email=agy-sync@local", "commit", "-m", f"sync({dev_id}): conversations batch {idx}/{total_batches}"],
                         mirror,
