@@ -2,6 +2,11 @@
 
 All notable changes to `agy-sync` are documented in this file.
 
+## [1.8.6] - 2026-12-04
+
+### Fixed
+- **Exclude Ephemeral `hook_state` & `.lock` Files**: Added `hook_state` to `EXCLUDED_DIR_NAMES` and `.lock` to `EXCLUDED_EXTENSIONS` in `secrets_filter.py` so per-machine runtime counters (such as `mempalace/hook_state/antigravity_save_count_*`) no longer cause constant pending-change churn or noisy background auto-pushes.
+
 ## [1.8.5] - 2026-12-03
 
 ### Fixed

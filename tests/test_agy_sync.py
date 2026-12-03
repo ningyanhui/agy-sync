@@ -93,10 +93,15 @@ class TestAgySync(unittest.TestCase):
         self.assertTrue(is_excluded("config/plugins/demo/node_modules/pkg/index.js")[0])
         self.assertTrue(is_excluded("config/plugins/demo/bin/tool.exe")[0])
         self.assertTrue(is_excluded("agents/skills/acme-internal/SKILL.md", ["agents/skills/acme-internal/**"])[0])
+        self.assertTrue(is_excluded("mempalace/hook_state/antigravity_save_count_9ac6690c")[0])
+        self.assertTrue(is_excluded("mempalace/hook_state/agy_sidecar_overview_cache.json")[0])
+        self.assertTrue(is_excluded("mempalace/temp.lock")[0])
 
         self.assertFalse(is_excluded("agents/skills/anysearch/.env.example")[0])
         self.assertFalse(is_excluded("config/rules/AGENTS.md")[0])
         self.assertFalse(is_excluded("agents/skills/query-intent/scripts/token_usage.py")[0])
+        self.assertFalse(is_excluded("mempalace/convos/sessions/demo.md")[0])
+        self.assertFalse(is_excluded("mempalace/known_entities.json")[0])
 
     def test_paths_and_project_matching(self) -> None:
         win_uri = path_to_file_uri(r"D:\Projects\笔记项目", "windows")
