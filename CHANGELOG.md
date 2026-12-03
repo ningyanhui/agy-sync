@@ -2,6 +2,12 @@
 
 All notable changes to `agy-sync` are documented in this file.
 
+## [1.8.1] - 2026-12-03
+
+### Fixed
+- **Windows `npm.cmd` `[WinError 2]` in Dependency Installer**: Resolved `npm` executable via `runtimes["npm"]` (`npm.cmd`) and wrapped dependency `subprocess.run` calls in `OSError` guards so missing/unrunnable binaries never abort `apply_pull`.
+- **Windows Racy-Git `mtime` Flakiness & Empty Batch Guard**: Write fresh bytes in `export_unpacked_tree_for_git` instead of copying stale timestamps (`shutil.copy2`), and skip empty conversation folders during chunked `git add`.
+
 ## [1.8.0] - 2026-12-03
 
 ### Added

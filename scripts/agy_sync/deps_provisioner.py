@@ -453,20 +453,24 @@ def install_dependencies(
     for dep in audit["missingPackageDeps"]:
         pkg_dir = Path(dep["path"])
         if dep["type"] == "npm":
-            if not runtimes.get("npm"):
+            npm_bin = runtimes.get("npm")
+            if not npm_bin:
                 actions.append({"target": dep["name"], "status": "blocked_no_npm"})
                 continue
-            cmd = ["npm", "ci", "--omit=dev"] if (pkg_dir / "package-lock.json").exists() else ["npm", "install", "--omit=dev"]
+            cmd = [npm_bin, "ci", "--omit=dev"] if (pkg_dir / "package-lock.json").exists() else [npm_bin, "install", "--omit=dev"]
             if dry_run:
                 actions.append({"target": dep["name"], "status": "would_run", "command": " ".join(cmd), "cwd": str(pkg_dir)})
             else:
-                res = subprocess.run(cmd, cwd=str(pkg_dir), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180, check=False, **no_window)
-                actions.append({
-                    "target": dep["name"],
-                    "status": "installed" if res.returncode == 0 else "failed",
-                    "command": " ".join(cmd),
-                    "stderr": (res.stderr or "")[-400:],
-                })
+                try:
+                    res = subprocess.run(cmd, cwd=str(pkg_dir), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180, check=False, **no_window)
+                    actions.append({
+                        "target": dep["name"],
+                        "status": "installed" if res.returncode == 0 else "failed",
+                        "command": " ".join(cmd),
+                        "stderr": (res.stderr or "")[-400:],
+                    })
+                except OSError as exc:
+                    actions.append({"target": dep["name"], "status": "failed", "command": " ".join(cmd), "stderr": str(exc)})
 
         elif dep["type"] == "python-venv":
             py = runtimes.get("python")
@@ -478,18 +482,21 @@ def install_dependencies(
             if dry_run:
                 actions.append({"target": dep["name"], "status": "would_create_venv", "cwd": str(pkg_dir)})
             else:
-                subprocess.run([py, "-m", "venv", str(venv_dir)], capture_output=True, timeout=60, check=False, **no_window)
-                if (pkg_dir / "requirements.txt").exists():
-                    cmd = [str(pip_bin), "install", "-r", "requirements.txt"]
-                else:
-                    cmd = [str(pip_bin), "install", "."]
-                res = subprocess.run(cmd, cwd=str(pkg_dir), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180, check=False, **no_window)
-                actions.append({
-                    "target": dep["name"],
-                    "status": "installed" if res.returncode == 0 else "failed",
-                    "command": " ".join(cmd),
-                    "stderr": (res.stderr or "")[-400:],
-                })
+                try:
+                    subprocess.run([py, "-m", "venv", str(venv_dir)], capture_output=True, timeout=60, check=False, **no_window)
+                    if (pkg_dir / "requirements.txt").exists():
+                        cmd = [str(pip_bin), "install", "-r", "requirements.txt"]
+                    else:
+                        cmd = [str(pip_bin), "install", "."]
+                    res = subprocess.run(cmd, cwd=str(pkg_dir), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180, check=False, **no_window)
+                    actions.append({
+                        "target": dep["name"],
+                        "status": "installed" if res.returncode == 0 else "failed",
+                        "command": " ".join(cmd),
+                        "stderr": (res.stderr or "")[-400:],
+                    })
+                except OSError as exc:
+                    actions.append({"target": dep["name"], "status": "failed", "stderr": str(exc)})
 
     seen_pip: set[str] = set()
     for exe in audit["missingMcpExecutables"]:
@@ -508,13 +515,16 @@ def install_dependencies(
         if dry_run:
             actions.append({"target": pkg_name, "status": "would_run", "command": " ".join(cmd)})
         else:
-            res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180, check=False, **no_window)
-            actions.append({
-                "target": pkg_name,
-                "status": "installed" if res.returncode == 0 else "failed",
-                "command": " ".join(cmd),
-                "stderr": (res.stderr or "")[-400:],
-            })
+            try:
+                res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180, check=False, **no_window)
+                actions.append({
+                    "target": pkg_name,
+                    "status": "installed" if res.returncode == 0 else "failed",
+                    "command": " ".join(cmd),
+                    "stderr": (res.stderr or "")[-400:],
+                })
+            except OSError as exc:
+                actions.append({"target": pkg_name, "status": "failed", "command": " ".join(cmd), "stderr": str(exc)})
 
     if allow_install_scripts and manifest:
         for pkg in manifest.get("packages") or []:
@@ -531,12 +541,15 @@ def install_dependencies(
                 if dry_run:
                     actions.append({"target": pkg["name"], "status": "would_run_script", "command": " ".join(cmd)})
                 else:
-                    res = subprocess.run(cmd, cwd=str(pkg_dir), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180, check=False, **no_window)
-                    actions.append({
-                        "target": pkg["name"],
-                        "status": "installed" if res.returncode == 0 else "failed",
-                        "command": " ".join(cmd),
-                    })
+                    try:
+                        res = subprocess.run(cmd, cwd=str(pkg_dir), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180, check=False, **no_window)
+                        actions.append({
+                            "target": pkg["name"],
+                            "status": "installed" if res.returncode == 0 else "failed",
+                            "command": " ".join(cmd),
+                        })
+                    except OSError as exc:
+                        actions.append({"target": pkg["name"], "status": "failed", "command": " ".join(cmd), "stderr": str(exc)})
 
     return {
         "ok": True,

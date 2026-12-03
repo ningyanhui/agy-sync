@@ -1001,7 +1001,7 @@ def export_unpacked_tree_for_git(
             continue
         if not dst.exists() or sha256_bytes(dst.read_bytes()) != h:
             dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(abs_path, dst)
+            dst.write_bytes(data)
             copied_count += 1
 
     # Remove files in tree/ that belong to an active pushed module and were deleted/tombstoned locally
