@@ -11,6 +11,7 @@ import shutil
 import sqlite3
 import tarfile
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -23,7 +24,12 @@ from .paths import (
     resolve_remote_cache_dir,
     safe_join,
 )
-from .project_matcher import inspect_local_project
+from .project_matcher import (
+    ensure_local_antigravity_project,
+    inspect_local_project,
+    list_antigravity_projects,
+    preferred_project_id_from_summaries,
+)
 from .secrets_filter import is_excluded
 
 MAX_SINGLE_GIT_FILE_BYTES = 95 * 1024 * 1024
@@ -74,9 +80,10 @@ def _rewrite_protobuf_uris(
     old_norm_paths: set[str],
     target_encoded: str,
     target_colon: str,
+    string_replacements: dict[str, str] | None = None,
 ) -> bytes:
-    """Safely rewrite matching file:// workspace URIs inside protobuf wire-format blobs."""
-    if not buf or not old_norm_paths:
+    """Safely rewrite matching file:// workspace URIs and string IDs inside protobuf wire-format blobs."""
+    if not buf or (not old_norm_paths and not string_replacements):
         return buf
     pos = 0
     n = len(buf)
@@ -130,7 +137,9 @@ def _rewrite_protobuf_uris(
             except UnicodeDecodeError:
                 txt = ""
 
-            if txt.startswith("file://"):
+            if string_replacements and txt in string_replacements:
+                new_chunk = string_replacements[txt].encode("utf-8")
+            elif txt.startswith("file://") and old_norm_paths:
                 decoded_path = file_uri_to_path(txt)
                 if decoded_path and normalize_compare_path(decoded_path) in old_norm_paths:
                     base_target = target_encoded if ("%3A" in txt or "%3a" in txt) else target_colon
@@ -138,7 +147,13 @@ def _rewrite_protobuf_uris(
                         base_target += "/"
                     new_chunk = base_target.encode("utf-8")
             elif len(chunk) >= 2:
-                nested = _rewrite_protobuf_uris(chunk, old_norm_paths, target_encoded, target_colon)
+                nested = _rewrite_protobuf_uris(
+                    chunk,
+                    old_norm_paths,
+                    target_encoded,
+                    target_colon,
+                    string_replacements=string_replacements,
+                )
                 if nested != chunk:
                     new_chunk = nested
 
@@ -156,8 +171,9 @@ def _rewrite_conv_db_metadata_uris(
     old_norm_paths: set[str],
     target_encoded: str,
     target_colon: str,
+    string_replacements: dict[str, str] | None = None,
 ) -> bool:
-    if not old_norm_paths or not db_path.exists():
+    if (not old_norm_paths and not string_replacements) or not db_path.exists():
         return False
     conn = sqlite3.connect(str(db_path), timeout=10.0)
     updated = False
@@ -171,7 +187,13 @@ def _rewrite_conv_db_metadata_uris(
             if not isinstance(data, (bytes, bytearray)) or not data:
                 continue
             raw_bytes = bytes(data)
-            rewritten = _rewrite_protobuf_uris(raw_bytes, old_norm_paths, target_encoded, target_colon)
+            rewritten = _rewrite_protobuf_uris(
+                raw_bytes,
+                old_norm_paths,
+                target_encoded,
+                target_colon,
+                string_replacements=string_replacements,
+            )
             if rewritten != raw_bytes:
                 conn.execute("UPDATE trajectory_metadata_blob SET data = ? WHERE id = ?", (rewritten, row_id))
                 updated = True
@@ -247,12 +269,23 @@ def list_local_conversations(paths: SyncPaths, sync_config: dict[str, Any]) -> l
     if not db_path.exists():
         return []
 
-    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-    conn.row_factory = sqlite3.Row
-    try:
-        rows = [dict(r) for r in conn.execute("SELECT * FROM conversation_summaries").fetchall()]
-    finally:
-        conn.close()
+    rows: list[dict[str, Any]] = []
+    for attempt in range(2):
+        try:
+            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=10.0)
+            conn.row_factory = sqlite3.Row
+            try:
+                rows = [dict(r) for r in conn.execute("SELECT * FROM conversation_summaries").fetchall()]
+                break
+            finally:
+                conn.close()
+        except sqlite3.OperationalError:
+            if attempt == 0:
+                time.sleep(0.2)
+                continue
+            return []
+        except Exception:
+            return []
 
     by_cid = {r["conversation_id"]: r for r in rows}
     bindings = dict(sync_config.get("projectBindings") or {})
@@ -532,7 +565,12 @@ def export_conversations_unpacked(
     }
 
 
-def _upsert_summary_row(db_path: Path, row: dict[str, Any], target_workspace_uris: str) -> None:
+def _upsert_summary_row(
+    db_path: Path,
+    row: dict[str, Any],
+    target_workspace_uris: str,
+    target_project_id: str | None = None,
+) -> None:
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(db_path), timeout=10.0)
     try:
@@ -543,6 +581,8 @@ def _upsert_summary_row(db_path: Path, row: dict[str, Any], target_workspace_uri
 
         row_copy = dict(row)
         row_copy["workspace_uris"] = target_workspace_uris
+        if target_project_id:
+            row_copy["project_id"] = target_project_id
         raw_hex = row_copy.pop("raw_summary_hex", "")
         if "raw_summary" in table_cols:
             row_copy["raw_summary"] = bytes.fromhex(raw_hex) if raw_hex else b""
@@ -579,6 +619,7 @@ def import_conversation_dir(
     local_projects: dict[str, dict[str, Any]],
     dry_run: bool = False,
     parent_map: dict[str, str] | None = None,
+    preferred_project_ids: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Import a single unpacked conversation directory (with conversation.db or conversation.db.gz)."""
     meta_file = src_dir / "conv-meta.json"
@@ -605,6 +646,8 @@ def import_conversation_dir(
             return {"conversationId": cid, "rootConversationId": root_cid, "action": "skipped_global_excluded", "canonicalProjectId": canon_pid}
         target_ws_uris = ""
         local_proj_path = ""
+        target_project_id = str(row.get("project_id") or "outside-of-project")
+        project_created = False
     else:
         if not (sync_config.get("modules") or {}).get("conversations", True):
             return {"conversationId": cid, "action": "skipped_project_convs_disabled", "canonicalProjectId": canon_pid}
@@ -615,13 +658,24 @@ def import_conversation_dir(
             return {"conversationId": cid, "action": "skipped_project_not_local", "canonicalProjectId": canon_pid}
         local_proj_path = local_projects[canon_pid]["localPath"]
         target_ws_uris = json.dumps([path_to_file_uri(local_proj_path, sync_config.get("os"))])
+        pref_pid = (preferred_project_ids or {}).get(canon_pid) or str(row.get("project_id") or "")
+        proj_reg = ensure_local_antigravity_project(
+            paths,
+            local_proj_path,
+            preferred_project_id=pref_pid,
+            os_name=sync_config.get("os"),
+            dry_run=dry_run,
+        )
+        target_project_id = str(proj_reg.get("projectId") or row.get("project_id") or "")
+        project_created = bool(proj_reg.get("created"))
 
     existing_ws_uris = ""
+    existing_pid = ""
     if paths.conversation_summaries_db.exists():
-        conn = sqlite3.connect(f"file:{paths.conversation_summaries_db}?mode=ro", uri=True)
+        conn = sqlite3.connect(f"file:{paths.conversation_summaries_db}?mode=ro", uri=True, timeout=10.0)
         try:
             existing = conn.execute(
-                "SELECT step_count, last_modified_time, workspace_uris FROM conversation_summaries WHERE conversation_id = ?",
+                "SELECT step_count, last_modified_time, workspace_uris, project_id FROM conversation_summaries WHERE conversation_id = ?",
                 (cid,),
             ).fetchone()
         finally:
@@ -630,15 +684,26 @@ def import_conversation_dir(
             local_steps = int(existing[0] or 0)
             local_mtime = str(existing[1] or "")
             existing_ws_uris = str(existing[2] or "")
+            existing_pid = str(existing[3] or "")
             ws_matches = canon_pid == "_global" or existing_ws_uris == target_ws_uris
-            if local_steps == remote_steps and local_mtime >= remote_mtime and ws_matches:
-                return {"conversationId": cid, "rootConversationId": root_cid, "action": "unchanged", "canonicalProjectId": canon_pid}
-            if local_steps > remote_steps and local_mtime > remote_mtime and ws_matches:
+            pid_matches = canon_pid == "_global" or not target_project_id or existing_pid == target_project_id
+            if local_steps == remote_steps and local_mtime >= remote_mtime and ws_matches and pid_matches:
+                return {
+                    "conversationId": cid,
+                    "rootConversationId": root_cid,
+                    "action": "unchanged",
+                    "canonicalProjectId": canon_pid,
+                    "projectId": target_project_id,
+                    "projectCreated": project_created,
+                }
+            if local_steps > remote_steps and local_mtime > remote_mtime and ws_matches and pid_matches:
                 return {
                     "conversationId": cid,
                     "rootConversationId": root_cid,
                     "action": "skipped_local_newer",
                     "canonicalProjectId": canon_pid,
+                    "projectId": target_project_id,
+                    "projectCreated": project_created,
                     "localSteps": local_steps,
                     "remoteSteps": remote_steps,
                 }
@@ -648,6 +713,8 @@ def import_conversation_dir(
             "conversationId": cid,
             "action": "would_import",
             "canonicalProjectId": canon_pid,
+            "projectId": target_project_id,
+            "projectCreated": project_created,
             "title": row.get("title", ""),
             "stepCount": remote_steps,
         }
@@ -655,6 +722,7 @@ def import_conversation_dir(
     old_norm_paths: set[str] = set()
     target_encoded = ""
     target_colon = ""
+    string_replacements: dict[str, str] = {}
     if canon_pid != "_global" and local_proj_path:
         target_encoded = path_to_file_uri(local_proj_path, sync_config.get("os"))
         target_colon = target_encoded.replace("%3A", ":", 1).replace("%3a", ":", 1)
@@ -665,6 +733,9 @@ def import_conversation_dir(
                 norm_dec = normalize_compare_path(dec)
                 if norm_dec and norm_dec != target_norm:
                     old_norm_paths.add(norm_dec)
+        for old_pid in (str(row.get("project_id") or ""), existing_pid):
+            if old_pid and old_pid != "outside-of-project" and target_project_id and old_pid != target_project_id:
+                string_replacements[old_pid] = target_project_id
 
     raw_db_src = src_dir / "conversation.db"
     gz_db_src = src_dir / "conversation.db.gz"
@@ -680,8 +751,14 @@ def import_conversation_dir(
     else:
         shutil.copy2(raw_db_src, tmp_db)
 
-    if old_norm_paths:
-        _rewrite_conv_db_metadata_uris(tmp_db, old_norm_paths, target_encoded, target_colon)
+    if old_norm_paths or string_replacements:
+        _rewrite_conv_db_metadata_uris(
+            tmp_db,
+            old_norm_paths,
+            target_encoded,
+            target_colon,
+            string_replacements=string_replacements,
+        )
     try:
         os.replace(tmp_db, conv_dst)
     except OSError:
@@ -715,21 +792,32 @@ def import_conversation_dir(
 
     row_to_store = dict(row)
     raw_hex = str(row_to_store.get("raw_summary_hex") or "")
-    if raw_hex and old_norm_paths:
+    if raw_hex and (old_norm_paths or string_replacements):
         try:
             rewritten_raw = _rewrite_protobuf_uris(
-                bytes.fromhex(raw_hex), old_norm_paths, target_encoded, target_colon
+                bytes.fromhex(raw_hex),
+                old_norm_paths,
+                target_encoded,
+                target_colon,
+                string_replacements=string_replacements,
             )
             row_to_store["raw_summary_hex"] = rewritten_raw.hex()
         except ValueError:
             pass
 
-    _upsert_summary_row(paths.conversation_summaries_db, row_to_store, target_ws_uris)
+    _upsert_summary_row(
+        paths.conversation_summaries_db,
+        row_to_store,
+        target_ws_uris,
+        target_project_id=target_project_id if canon_pid != "_global" else None,
+    )
     return {
         "conversationId": cid,
         "rootConversationId": root_cid,
         "action": "imported",
         "canonicalProjectId": canon_pid,
+        "projectId": target_project_id,
+        "projectCreated": project_created,
         "title": row.get("title", ""),
         "stepCount": remote_steps,
     }
@@ -742,6 +830,7 @@ def import_conversation_archive(
     local_projects: dict[str, dict[str, Any]],
     dry_run: bool = False,
     parent_map: dict[str, str] | None = None,
+    preferred_project_ids: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Import a single conversation .tar.gz if its project exists locally (or is _global)."""
     with tarfile.open(archive_path, "r:gz") as tar, tempfile.TemporaryDirectory() as tmp_dir:
@@ -755,7 +844,109 @@ def import_conversation_archive(
             dst.parent.mkdir(parents=True, exist_ok=True)
             with tar.extractfile(member) as src_f, open(dst, "wb") as dst_f:
                 shutil.copyfileobj(src_f, dst_f)
-        return import_conversation_dir(paths, sync_config, tmp_root, local_projects, dry_run=dry_run, parent_map=parent_map)
+        return import_conversation_dir(
+            paths,
+            sync_config,
+            tmp_root,
+            local_projects,
+            dry_run=dry_run,
+            parent_map=parent_map,
+            preferred_project_ids=preferred_project_ids,
+        )
+
+
+def ensure_synced_projects_registered(
+    paths: SyncPaths,
+    sync_config: dict[str, Any],
+    local_projects: dict[str, dict[str, Any]],
+    dry_run: bool = False,
+) -> list[dict[str, Any]]:
+    """Ensure local project folders with synced conversations are registered in ~/.gemini/config/projects/."""
+    excluded_projects = set(str(x) for x in (sync_config.get("excludedProjects") or []))
+    existing_ids = {p["id"] for p in list_antigravity_projects(paths)}
+    results: list[dict[str, Any]] = []
+
+    for cid, pinfo in (local_projects or {}).items():
+        if cid in excluded_projects:
+            continue
+        local_path = str(pinfo.get("localPath") or "").strip()
+        if not local_path:
+            continue
+        pref_pid = preferred_project_id_from_summaries(paths, local_path)
+        has_convs = int(pinfo.get("conversationCount") or 0) > 0 or bool(pref_pid)
+        if not has_convs:
+            continue
+        reg = ensure_local_antigravity_project(
+            paths,
+            local_path,
+            preferred_project_id=pref_pid,
+            os_name=sync_config.get("os"),
+            dry_run=dry_run,
+        )
+        if not reg.get("ok"):
+            continue
+        target_pid = str(reg.get("projectId") or "")
+        remapped = 0
+        if not dry_run and target_pid and paths.conversation_summaries_db.exists():
+            norm_target = normalize_compare_path(local_path)
+            target_encoded = path_to_file_uri(local_path, sync_config.get("os"))
+            target_colon = target_encoded.replace("%3A", ":", 1).replace("%3a", ":", 1)
+            conn = sqlite3.connect(str(paths.conversation_summaries_db), timeout=10.0)
+            try:
+                rows = conn.execute(
+                    "SELECT conversation_id, project_id, workspace_uris, raw_summary FROM conversation_summaries WHERE project_id != '' AND project_id != 'outside-of-project' AND project_id != ?",
+                    (target_pid,),
+                ).fetchall()
+                updates: list[tuple[str, bytes, str]] = []
+                for conv_id, old_pid, ws_raw, raw_sum in rows:
+                    old_pid_s = str(old_pid or "")
+                    if old_pid_s in existing_ids:
+                        continue
+                    matches_path = any(
+                        file_uri_to_path(u) and normalize_compare_path(file_uri_to_path(u)) == norm_target
+                        for u in _parse_ws_uris(str(ws_raw or ""))
+                    )
+                    if not matches_path:
+                        continue
+                    new_raw = raw_sum if isinstance(raw_sum, (bytes, bytearray)) else b""
+                    if new_raw:
+                        new_raw = _rewrite_protobuf_uris(
+                            bytes(new_raw),
+                            set(),
+                            target_encoded,
+                            target_colon,
+                            string_replacements={old_pid_s: target_pid},
+                        )
+                    updates.append((target_pid, new_raw, str(conv_id)))
+                    conv_db = paths.conversations_dir / f"{conv_id}.db"
+                    if conv_db.exists():
+                        try:
+                            _rewrite_conv_db_metadata_uris(
+                                conv_db,
+                                set(),
+                                target_encoded,
+                                target_colon,
+                                string_replacements={old_pid_s: target_pid},
+                            )
+                        except sqlite3.OperationalError:
+                            pass
+                if updates:
+                    conn.executemany(
+                        "UPDATE conversation_summaries SET project_id = ?, raw_summary = ? WHERE conversation_id = ?",
+                        updates,
+                    )
+                    conn.commit()
+                    remapped = len(updates)
+            finally:
+                conn.close()
+        results.append({
+            "canonicalProjectId": cid,
+            "localPath": local_path,
+            "projectId": target_pid,
+            "created": bool(reg.get("created")),
+            "remappedCount": remapped,
+        })
+    return results
 
 
 def build_global_conversations_view(
@@ -781,8 +972,31 @@ def build_global_conversations_view(
     remote_convs_map = {
         str(cid): entry
         for cid, entry in ((remote_conv_index or {}).get("conversations") or {}).items()
-        if isinstance(entry, dict) and entry.get("canonicalProjectId", "_global") == "_global"
+        if isinstance(entry, dict) and (entry.get("canonicalProjectId") or "_global") == "_global"
     }
+    cache_dirs = [resolve_remote_cache_dir(paths, sync_config)]
+    if paths.staging_pull_dir not in cache_dirs:
+        cache_dirs.append(paths.staging_pull_dir)
+    for cdir in cache_dirs:
+        gdir = cdir / "conversations" / "_global"
+        if not gdir.exists():
+            continue
+        for meta_f in gdir.glob("*/conv-meta.json"):
+            try:
+                m = json.loads(meta_f.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            mcid = str(m.get("conversationId") or meta_f.parent.name)
+            if mcid and mcid not in remote_convs_map and (m.get("canonicalProjectId") or "_global") == "_global":
+                mrow = m.get("row") or {}
+                remote_convs_map[mcid] = {
+                    "conversationId": mcid,
+                    "canonicalProjectId": "_global",
+                    "title": str(mrow.get("title") or ""),
+                    "stepCount": int(mrow.get("step_count") or 0),
+                    "lastModifiedTime": str(mrow.get("last_modified_time") or ""),
+                    "parentConversationId": str(mrow.get("parent_conversation_id") or ""),
+                }
 
     parent_map: dict[str, str] = {}
     for cid, entry in remote_convs_map.items():

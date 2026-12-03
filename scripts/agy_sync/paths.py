@@ -91,6 +91,10 @@ class SyncPaths:
         return self.antigravity_dir / "chapter_titles"
 
     @property
+    def projects_dir(self) -> Path:
+        return self.config_dir / "projects"
+
+    @property
     def sync_config_path(self) -> Path:
         return self.plugin_data_dir / "sync-config.json"
 

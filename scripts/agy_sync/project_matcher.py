@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import os
 import re
 import sqlite3
 import subprocess
 import json
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -61,6 +63,230 @@ def get_git_remote_origin(local_path: Path) -> str:
     except Exception:
         pass
     return ""
+
+
+def get_git_default_branch(local_path: Path) -> str:
+    """Return default branch name ('main', 'master', etc.) if local_path is a git repo, else ''."""
+    if not local_path.exists() or not local_path.is_dir() or not (local_path / ".git").exists():
+        return ""
+    try:
+        res = subprocess.run(
+            ["git", "-C", str(local_path), "symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=3,
+            check=False,
+            **_NO_WINDOW_KWARGS,
+        )
+        if res.returncode == 0:
+            out = res.stdout.strip()
+            if out.startswith("origin/"):
+                out = out[len("origin/"):]
+            if out:
+                return out
+    except Exception:
+        pass
+    try:
+        res = subprocess.run(
+            ["git", "-C", str(local_path), "branch", "--show-current"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=3,
+            check=False,
+            **_NO_WINDOW_KWARGS,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            return res.stdout.strip()
+    except Exception:
+        pass
+    return ""
+
+
+_UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+
+
+def _is_valid_uuid(val: str) -> bool:
+    return bool(_UUID_RE.match(str(val or "").strip()))
+
+
+def _extract_project_folder_uris(proj_data: dict[str, Any]) -> list[str]:
+    resources = ((proj_data.get("projectResources") or {}).get("resources") or [])
+    if not isinstance(resources, list):
+        return []
+    uris: list[str] = []
+    for res in resources:
+        if not isinstance(res, dict):
+            continue
+        gf = res.get("gitFolder")
+        if isinstance(gf, dict) and gf.get("folderUri"):
+            uris.append(str(gf["folderUri"]))
+        elif res.get("folderUri"):
+            uris.append(str(res["folderUri"]))
+        elif res.get("uri"):
+            uris.append(str(res["uri"]))
+    return uris
+
+
+def list_antigravity_projects(paths: SyncPaths) -> list[dict[str, Any]]:
+    """Read local Antigravity project definition JSON files from ~/.gemini/config/projects/."""
+    pdir = paths.projects_dir
+    if not pdir.exists() or not pdir.is_dir():
+        return []
+    items: list[dict[str, Any]] = []
+    for fp in sorted(pdir.glob("*.json")):
+        try:
+            data = json.loads(fp.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(data, dict):
+            continue
+        uris = _extract_project_folder_uris(data)
+        if data.get("sidecar") and not uris:
+            continue
+        pid = str(data.get("id") or fp.stem).strip()
+        if not pid:
+            continue
+        norm_paths: set[str] = set()
+        for u in uris:
+            local_p = file_uri_to_path(u)
+            if local_p:
+                norm_paths.add(normalize_compare_path(local_p))
+        items.append({
+            "id": pid,
+            "name": str(data.get("name") or "").strip(),
+            "path": fp,
+            "uris": uris,
+            "normPaths": norm_paths,
+            "archived": bool(data.get("archived", False)),
+            "raw": data,
+        })
+    return items
+
+
+def preferred_project_id_from_summaries(paths: SyncPaths, local_path: str | Path) -> str:
+    """Return the most common valid UUID project_id in conversation_summaries.db matching local_path."""
+    db_path = paths.conversation_summaries_db
+    if not db_path.exists():
+        return ""
+    norm_target = normalize_compare_path(str(local_path))
+    if not norm_target:
+        return ""
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=10.0)
+        rows = conn.execute(
+            "SELECT project_id, workspace_uris, COUNT(*) FROM conversation_summaries WHERE project_id != '' AND project_id != 'outside-of-project' GROUP BY project_id, workspace_uris"
+        ).fetchall()
+        conn.close()
+    except Exception:
+        return ""
+    counts: dict[str, int] = {}
+    for pid, ws_raw, cnt in rows:
+        pid_s = str(pid or "").strip()
+        if not _is_valid_uuid(pid_s):
+            continue
+        for uri in _parse_workspace_uris(str(ws_raw or "")):
+            dec = file_uri_to_path(uri)
+            if dec and normalize_compare_path(dec) == norm_target:
+                counts[pid_s] = counts.get(pid_s, 0) + int(cnt or 1)
+                break
+    if not counts:
+        return ""
+    return max(counts.items(), key=lambda kv: (kv[1], kv[0]))[0]
+
+
+def ensure_local_antigravity_project(
+    paths: SyncPaths,
+    local_path: str | Path,
+    preferred_project_id: str = "",
+    os_name: str | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Ensure local_path is registered as an Antigravity project JSON so users can create new chats in it."""
+    p = Path(local_path).expanduser()
+    if not p.exists() or not p.is_dir():
+        return {"ok": False, "projectId": "", "created": False, "error": "directory_missing"}
+
+    norm_target = normalize_compare_path(str(p))
+    existing = list_antigravity_projects(paths)
+
+    archived_match: dict[str, Any] | None = None
+    for entry in existing:
+        if norm_target in entry["normPaths"]:
+            if not entry["archived"]:
+                return {
+                    "ok": True,
+                    "projectId": entry["id"],
+                    "name": entry["name"],
+                    "created": False,
+                    "filePath": str(entry["path"]),
+                }
+            if archived_match is None:
+                archived_match = entry
+
+    if archived_match is not None:
+        return {
+            "ok": True,
+            "projectId": archived_match["id"],
+            "name": archived_match["name"],
+            "created": False,
+            "filePath": str(archived_match["path"]),
+        }
+
+    pref = str(preferred_project_id or "").strip()
+    if _is_valid_uuid(pref) and not (paths.projects_dir / f"{pref}.json").exists():
+        project_id = pref
+    else:
+        project_id = str(uuid.uuid4())
+
+    taken_names = {e["name"].lower() for e in existing if e.get("name")}
+    base_name = p.name or "workspace"
+    name = base_name
+    if name.lower() in taken_names:
+        parent_cand = f"{p.parent.name}/{base_name}" if p.parent and p.parent.name else ""
+        if parent_cand and parent_cand.lower() not in taken_names:
+            name = parent_cand
+        else:
+            n = 2
+            while f"{base_name} ({n})".lower() in taken_names:
+                n += 1
+            name = f"{base_name} ({n})"
+
+    folder_uri = path_to_file_uri(p, os_name)
+    if (p / ".git").exists():
+        resource: dict[str, Any] = {
+            "gitFolder": {
+                "folderUri": folder_uri,
+                "defaultBranch": get_git_default_branch(p),
+            }
+        }
+    else:
+        resource = {"folderUri": folder_uri}
+
+    project_obj = {
+        "id": project_id,
+        "name": name,
+        "projectResources": {"resources": [resource]},
+        "permissionGrants": {"permissionGrants": {}, "v2Migrated": True},
+    }
+
+    dest = paths.projects_dir / f"{project_id}.json"
+    if not dry_run:
+        paths.projects_dir.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_name(f"{dest.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(project_obj, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        os.replace(tmp, dest)
+
+    return {
+        "ok": True,
+        "projectId": project_id,
+        "name": name,
+        "created": True,
+        "filePath": str(dest),
+    }
 
 
 def inspect_local_project(local_path: str | Path, bindings: dict[str, str] | None = None) -> dict[str, Any]:
@@ -274,6 +500,31 @@ def discover_local_projects(paths: SyncPaths, sync_config: dict[str, Any]) -> di
                 }
         elif normalize_compare_path(str(rp)) != normalize_compare_path(str(paths.home_dir)):
             scan_parents.append(rp)
+
+    for agy_proj in list_antigravity_projects(paths):
+        for u in agy_proj.get("uris") or []:
+            local_str = file_uri_to_path(u)
+            if not local_str:
+                continue
+            ap = Path(local_str)
+            if not (ap.exists() and ap.is_dir()):
+                continue
+            info = inspect_local_project(ap, bindings=bindings)
+            cid = info["canonicalId"]
+            if cid not in discovered:
+                discovered[cid] = {
+                    "canonicalId": cid,
+                    "repoName": _friendly_repo_name(cid, ap, info["gitRemote"]),
+                    "localPath": str(ap),
+                    "parentWorkspace": "",
+                    "workspaceUri": path_to_file_uri(ap, os_name),
+                    "matchMethod": info["matchMethod"],
+                    "gitRemote": info["gitRemote"],
+                    "requiresBinding": info["requiresBinding"],
+                    "conversationCount": 0,
+                }
+            if not (ap / ".git").exists() and normalize_compare_path(str(ap)) != normalize_compare_path(str(paths.home_dir)):
+                scan_parents.append(ap)
 
     seen_parents: set[str] = set()
     for parent_dir in scan_parents:

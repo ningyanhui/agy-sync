@@ -2,6 +2,12 @@
 
 All notable changes to `agy-sync` are documented in this file.
 
+## [1.8.5] - 2026-12-03
+
+### Fixed
+- **Synced Projects Support Creating New Conversations (Auto Project Registration & ID Alignment)**: Added `SyncPaths.projects_dir`, `ensure_local_antigravity_project`, `list_antigravity_projects`, and `ensure_synced_projects_registered` (`project_matcher.py`, `conv_sync.py`, `bundle_sync.py`, `panel_bridge.py`, `mcp_server.py`) so imported/bound projects automatically create or reuse `~/.gemini/config/projects/<project_id>.json` (`gitFolder` with detected default branch or `folderUri`) and remap `project_id` across `conversation_summaries.db` and protobuf metadata blobs instead of appearing as read-only `Standalone` orphan folders.
+- **Fresh MCP Panel Dispatch & Resilient Global Conversations View**: Routed `agy_sync_panel` / `agy_sync_panel_action` through fresh `panel_bridge.py` subprocesses (`mcp_server.py`) to eliminate stale in-memory module drift after plugin updates; added SQLite lock retry and `conversations/_global/*/conv-meta.json` directory fallback (`conv_sync.py`); added explicit stale-backend reload warning and `localOnly` badge in `sidecars/sync-panel/app.js`.
+
 ## [1.8.4] - 2026-12-03
 
 ### Fixed

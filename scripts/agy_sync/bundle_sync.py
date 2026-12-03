@@ -15,6 +15,7 @@ from typing import Any
 from .config_store import load_sync_config, save_sync_config, utc_now_iso
 from .conv_sync import (
     _resolve_root_cid,
+    ensure_synced_projects_registered,
     export_conversations_unpacked,
     export_eligible_conversations,
     import_conversation_archive,
@@ -34,7 +35,7 @@ from .merge_engine import (
 )
 from .paths import SyncPaths, is_safe_tar_member, resolve_remote_cache_dir, safe_join
 from .progress import update_progress
-from .project_matcher import compute_shared_projects, discover_local_projects
+from .project_matcher import _is_valid_uuid, compute_shared_projects, discover_local_projects
 from .reconcile import (
     build_file_diff_entry,
     build_local_items_manifest,
@@ -817,6 +818,28 @@ def _logical_enabled_by_modules(logical: str, modules: dict[str, Any]) -> bool:
     return bool(modules.get("config", True))
 
 
+def _compute_preferred_project_ids(conv_root: Path) -> dict[str, str]:
+    counts: dict[str, dict[str, int]] = {}
+    if not conv_root.exists():
+        return {}
+    for meta_f in conv_root.rglob("conv-meta.json"):
+        try:
+            meta = json.loads(meta_f.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        cpid = str(meta.get("canonicalProjectId") or "")
+        pid = str((meta.get("row") or {}).get("project_id") or "").strip()
+        if not cpid or cpid == "_global" or not _is_valid_uuid(pid):
+            continue
+        bucket = counts.setdefault(cpid, {})
+        bucket[pid] = bucket.get(pid, 0) + 1
+    return {
+        cpid: max(bucket.items(), key=lambda kv: (kv[1], kv[0]))[0]
+        for cpid, bucket in counts.items()
+        if bucket
+    }
+
+
 def apply_pull(
     paths: SyncPaths,
     sync_config: dict[str, Any],
@@ -957,6 +980,7 @@ def apply_pull(
     # Conversations
     local_projects = discover_local_projects(paths, sync_config)
     conv_results: list[dict[str, Any]] = []
+    registered_projects: list[dict[str, Any]] = []
     conv_root = pull_dir / "conversations"
     if (modules.get("conversations", True) or modules.get("globalConversations", True)) and conv_root.exists():
         indexed_rels: dict[str, str] = {}
@@ -980,6 +1004,8 @@ def apply_pull(
                     continue
             res = import_conversation_archive(paths, sync_config, arc, local_projects, dry_run=dry_run, parent_map=rem_parent_map)
             conv_results.append(res)
+        if modules.get("conversations", True):
+            registered_projects = ensure_synced_projects_registered(paths, sync_config, local_projects, dry_run=dry_run)
 
     dep_result: dict[str, Any]
     if auto_install_deps and not dry_run:
@@ -1014,14 +1040,19 @@ def apply_pull(
 
     reconciliation = reconcile_inventory(paths, sync_config, remote_meta=meta)
 
+    any_project_created = any(r.get("created") for r in registered_projects) or any(
+        r.get("projectCreated") for r in conv_results
+    )
+
     return {
         "ok": True,
         "dryRun": dry_run,
         "snapshotId": snap_id,
         "files": file_stats,
         "configChanges": config_changes,
-        "restartRecommended": bool(config_changes),
+        "restartRecommended": bool(config_changes or any_project_created),
         "conversations": conv_results,
+        "registeredProjects": registered_projects,
         "dependencies": dep_result,
         "reconciliation": reconciliation,
         "secrets": secrets_apply_res,
@@ -1370,21 +1401,41 @@ def apply_pull_from_git_tree(
 
     local_projects = discover_local_projects(paths, sync_config)
     conv_results: list[dict[str, Any]] = []
+    registered_projects: list[dict[str, Any]] = []
     conv_root = sync_root / "conversations"
     if (modules.get("conversations", True) or modules.get("globalConversations", True)) and conv_root.exists():
         rem_parent_map = _load_remote_parent_map(sync_root / "conversations-index.json")
+        pref_pids = _compute_preferred_project_ids(conv_root)
         imported_cids: set[str] = set()
         for meta_f in sorted(conv_root.rglob("conv-meta.json")):
             c_dir = meta_f.parent
             imported_cids.add(c_dir.name)
-            res = import_conversation_dir(paths, sync_config, c_dir, local_projects, dry_run=dry_run, parent_map=rem_parent_map)
+            res = import_conversation_dir(
+                paths,
+                sync_config,
+                c_dir,
+                local_projects,
+                dry_run=dry_run,
+                parent_map=rem_parent_map,
+                preferred_project_ids=pref_pids,
+            )
             conv_results.append(res)
         for arc in sorted(conv_root.rglob("*.tar.gz")):
             cid_stem = arc.name[:-len(".tar.gz")] if arc.name.endswith(".tar.gz") else arc.stem
             if cid_stem in imported_cids:
                 continue
-            res = import_conversation_archive(paths, sync_config, arc, local_projects, dry_run=dry_run, parent_map=rem_parent_map)
+            res = import_conversation_archive(
+                paths,
+                sync_config,
+                arc,
+                local_projects,
+                dry_run=dry_run,
+                parent_map=rem_parent_map,
+                preferred_project_ids=pref_pids,
+            )
             conv_results.append(res)
+        if modules.get("conversations", True):
+            registered_projects = ensure_synced_projects_registered(paths, sync_config, local_projects, dry_run=dry_run)
 
     deps_manifest = meta.get("dependenciesManifest")
     dm_path = sync_root / "dependencies-manifest.json"
@@ -1425,14 +1476,19 @@ def apply_pull_from_git_tree(
         sync_config = load_sync_config(paths)
 
     reconciliation = reconcile_inventory(paths, sync_config, remote_meta=meta)
+    any_project_created = any(r.get("created") for r in registered_projects) or any(
+        r.get("projectCreated") for r in conv_results
+    )
+
     return {
         "ok": True,
         "dryRun": dry_run,
         "snapshotId": snap_id,
         "files": file_stats,
         "configChanges": config_changes,
-        "restartRecommended": bool(config_changes),
+        "restartRecommended": bool(config_changes or any_project_created),
         "conversations": conv_results,
+        "registeredProjects": registered_projects,
         "dependencies": dep_result,
         "reconciliation": reconciliation,
         "secrets": secrets_apply_res,

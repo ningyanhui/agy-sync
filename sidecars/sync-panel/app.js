@@ -1549,16 +1549,30 @@ function renderProjects(state) {
 function renderGlobalConversations(state) {
   const dict = I18N[activeLang()] || I18N.en;
   const zh = activeLang() === 'zh';
-  const gv = state.globalConversationsView || { counts: {}, conversations: [], pendingRemoteDeletes: [] };
-  const counts = gv.counts || {};
+  const listEl = document.getElementById('globalConvsList');
   const countsEl = document.getElementById('globalConvsCounts');
+  if (!state || !state.globalConversationsView || typeof state.globalConversationsView !== 'object') {
+    if (countsEl) {
+      countsEl.innerHTML = `<span class="badge warn">${escapeHtml(zh ? '后端需重载' : 'Reload Required')}</span>`;
+    }
+    if (listEl) {
+      listEl.innerHTML = `<div class="alert-card"><strong>${escapeHtml(zh ? '当前运行中的同步服务进程版本较旧，尚未提供无项目（全局）会话列表。' : 'Running sync backend process is outdated and does not provide globalConversationsView.')}</strong><div class="row-sub" style="margin-top:4px;">${escapeHtml(zh ? '请按 Ctrl+Shift+P 执行 Reload Window 或重启 Antigravity 后刷新。' : 'Run Reload Window or restart Antigravity, then refresh.')}</div></div>`;
+    }
+    return;
+  }
+  const gv = state.globalConversationsView;
+  const counts = gv.counts || {};
   if (countsEl) {
-    countsEl.innerHTML = [
+    const chips = [
       [`${zh ? '总数' : 'Total'}: ${counts.total ?? 0}`, 'muted'],
       [`${zh ? '已选' : 'Selected'}: ${counts.selected ?? 0}`, (counts.selected || 0) > 0 ? 'ok' : 'muted'],
       [`${dict.status.synced[0]}: ${counts.synced ?? 0}`, (counts.synced || 0) > 0 ? 'ok' : 'muted'],
       [`${dict.status.remote_only[0]}: ${counts.remoteOnly ?? 0}`, (counts.remoteOnly || 0) > 0 ? 'warn' : 'muted'],
-    ].map(([lbl, cls]) => `<span class="badge ${cls}">${escapeHtml(lbl)}</span>`).join('');
+    ];
+    if ((counts.localOnly || 0) > 0) {
+      chips.push([`${dict.status.local_only[0]}: ${counts.localOnly}`, 'muted']);
+    }
+    countsEl.innerHTML = chips.map(([lbl, cls]) => `<span class="badge ${cls}">${escapeHtml(lbl)}</span>`).join('');
   }
 
   const premEl = document.getElementById('pendingRemoteConvDeletesArea');
@@ -1593,7 +1607,6 @@ function renderGlobalConversations(state) {
     });
   }
 
-  const listEl = document.getElementById('globalConvsList');
   if (!listEl) return;
   const query = (document.getElementById('globalConvSearch')?.value || '').trim().toLowerCase();
   const filtered = (gv.conversations || []).filter((c) => {

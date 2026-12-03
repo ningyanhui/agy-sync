@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import re
+import subprocess
 import sys
 import traceback
 from pathlib import Path
@@ -26,7 +28,12 @@ from agy_sync.bundle_sync import (  # noqa: E402
 from agy_sync.config_store import load_sync_config, save_sync_config  # noqa: E402
 from agy_sync.deps_provisioner import check_dependencies, install_dependencies  # noqa: E402
 from agy_sync.paths import SyncPaths, resolve_remote_cache_dir  # noqa: E402
-from agy_sync.project_matcher import discover_local_projects, inspect_local_project  # noqa: E402
+from agy_sync.project_matcher import (  # noqa: E402
+    discover_local_projects,
+    ensure_local_antigravity_project,
+    inspect_local_project,
+    preferred_project_id_from_summaries,
+)
 from agy_sync.reconcile import (  # noqa: E402
     reconcile_inventory,
     resolve_item_conflict,
@@ -288,7 +295,13 @@ def handle_tool_call(name: str, args: dict[str, Any], paths: SyncPaths | None = 
         bindings[cid] = str(p)
         cfg["projectBindings"] = bindings
         save_sync_config(paths, cfg)
-        return {"ok": True, "canonicalProjectId": cid, "localPath": str(p), "bindings": bindings}
+        reg = ensure_local_antigravity_project(
+            paths,
+            p,
+            preferred_project_id=preferred_project_id_from_summaries(paths, p),
+            os_name=cfg.get("os"),
+        )
+        return {"ok": True, "canonicalProjectId": cid, "localPath": str(p), "bindings": bindings, "registeredProject": reg}
 
     if name == "agy_sync_prepare_push":
         return prepare_push(paths, cfg, include_conversations=args.get("includeConversations"))
@@ -361,14 +374,50 @@ def handle_tool_call(name: str, args: dict[str, Any], paths: SyncPaths | None = 
         return {"ok": False, "error": f"Unknown resolve kind: {kind}"}
 
     if name == "agy_sync_panel":
-        return panel_dispatch("state", {}, paths=paths)
+        return _dispatch_panel_fresh("state", {}, paths=paths)
 
     if name == "agy_sync_panel_action":
         action = str(args.get("action") or "state")
         payload = args.get("payload") if isinstance(args.get("payload"), dict) else {}
-        return panel_dispatch(action, payload, paths=paths)
+        return _dispatch_panel_fresh(action, payload, paths=paths)
 
     return {"ok": False, "error": f"Unknown tool: {name}"}
+
+
+_NO_WINDOW_KWARGS: dict[str, Any] = (
+    {"creationflags": subprocess.CREATE_NO_WINDOW}
+    if hasattr(subprocess, "CREATE_NO_WINDOW")
+    else {}
+)
+
+
+def _dispatch_panel_fresh(action: str, payload: dict[str, Any], paths: SyncPaths) -> dict[str, Any]:
+    bridge = SCRIPTS_DIR / "panel_bridge.py"
+    if bridge.exists():
+        env = dict(os.environ)
+        env["PYTHONUTF8"] = "1"
+        env["PLUGIN_DATA"] = str(paths.plugin_data_dir)
+        timeout = 120 if action == "sync_now" else 30
+        try:
+            res = subprocess.run(
+                [sys.executable, str(bridge), action],
+                input=json.dumps(payload or {}),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                cwd=str(PLUGIN_ROOT),
+                env=env,
+                timeout=timeout,
+                check=False,
+                **_NO_WINDOW_KWARGS,
+            )
+            out = (res.stdout or "").strip()
+            if out:
+                return json.loads(out)
+        except Exception:
+            pass
+    return panel_dispatch(action, payload, paths=paths)
 
 
 def _build_mcp_app_html() -> str:

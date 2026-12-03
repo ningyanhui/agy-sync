@@ -22,7 +22,13 @@ from agy_sync.deps_provisioner import check_dependencies, install_dependencies  
 from agy_sync.git_transport import create_private_github_repo, has_remote_git_changes  # noqa: E402
 from agy_sync.paths import SyncPaths, resolve_remote_cache_dir  # noqa: E402
 from agy_sync.progress import clear_progress, read_progress, update_progress  # noqa: E402
-from agy_sync.project_matcher import build_projects_view, discover_local_projects, inspect_local_project  # noqa: E402
+from agy_sync.project_matcher import (  # noqa: E402
+    build_projects_view,
+    discover_local_projects,
+    ensure_local_antigravity_project,
+    inspect_local_project,
+    preferred_project_id_from_summaries,
+)
 from agy_sync.reconcile import (  # noqa: E402
     cancel_pending_device_removal,
     cancel_pending_remote_delete,
@@ -451,8 +457,14 @@ def dispatch(action: str, args: dict[str, Any], paths: SyncPaths | None = None) 
         bindings[cid] = str(p)
         cfg["projectBindings"] = bindings
         save_sync_config(paths, cfg)
+        reg = ensure_local_antigravity_project(
+            paths,
+            p,
+            preferred_project_id=preferred_project_id_from_summaries(paths, p),
+            os_name=cfg.get("os"),
+        )
         state = _build_state(paths)
-        state["actionResult"] = {"ok": True, "canonicalProjectId": cid, "localPath": str(p)}
+        state["actionResult"] = {"ok": True, "canonicalProjectId": cid, "localPath": str(p), "registeredProject": reg}
         return state
 
     if action == "unbind_project":

@@ -2062,6 +2062,212 @@ class TestAgySync(unittest.TestCase):
             self.assertIn("agents-skill:sk-a", cfg["excludedItems"]["skills"])
             self.assertIn("git:demo", cfg["excludedProjects"])
 
+    def test_synced_project_auto_registers_antigravity_project_and_remaps_existing_id(self) -> None:
+        import sqlite3
+        from agy_sync.conv_sync import _encode_varint, ensure_synced_projects_registered, import_conversation_dir
+        from agy_sync.paths import path_to_file_uri
+        from agy_sync.project_matcher import discover_local_projects
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Scenario A: Fresh target machine (no projects/*.json) imports synced Git project conv
+            home_a = root / "home_a"
+            proj_a = root / "repos" / "demo-oracle"
+            proj_a.mkdir(parents=True)
+            subprocess.run(["git", "init", "-b", "main", str(proj_a)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(proj_a), "remote", "add", "origin", "https://github.com/example/demo-oracle.git"], check=True, capture_output=True)
+
+            paths_a = SyncPaths.discover(home_dir=home_a)
+            cfg_a = load_sync_config(paths_a)
+            cfg_a["projectBindings"] = {"demo-oracle": str(proj_a)}
+            save_sync_config(paths_a, cfg_a)
+
+            paths_a.conversation_summaries_db.parent.mkdir(parents=True, exist_ok=True)
+            sconn = sqlite3.connect(str(paths_a.conversation_summaries_db))
+            sconn.execute(
+                "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, step_count INTEGER, last_modified_time TEXT, workspace_uris TEXT, project_id TEXT, parent_conversation_id TEXT, raw_summary BLOB)"
+            )
+            sconn.commit()
+            sconn.close()
+
+            remote_pid = "711c0516-1814-4167-95f8-d3a47853b5e4"
+            local_pid_existing = "aaaaaaaa-1111-4222-8333-bbbbbbbbbbbb"
+            src_conv = root / "src_conv"
+            src_conv.mkdir()
+            conv_id = "11111111-2222-4333-8444-555555555555"
+
+            def _pb_str(field_num: int, text: str) -> bytes:
+                b = text.encode("utf-8")
+                return _encode_varint((field_num << 3) | 2) + _encode_varint(len(b)) + b
+
+            blob_bytes = _pb_str(1, path_to_file_uri(r"C:\OldMachine\demo-oracle", "windows")) + _pb_str(2, remote_pid)
+            cdb = sqlite3.connect(str(src_conv / "conversation.db"))
+            cdb.execute("CREATE TABLE trajectory_metadata_blob (id INTEGER PRIMARY KEY, data BLOB)")
+            cdb.execute("INSERT INTO trajectory_metadata_blob (id, data) VALUES (1, ?)", (blob_bytes,))
+            cdb.commit()
+            cdb.close()
+
+            meta_obj = {
+                "conversationId": conv_id,
+                "canonicalProjectId": "demo-oracle",
+                "fingerprint": "fp-1",
+                "row": {
+                    "conversation_id": conv_id,
+                    "title": "Demo Chat",
+                    "step_count": 10,
+                    "last_modified_time": "2026-12-03T10:00:00Z",
+                    "workspace_uris": json.dumps([path_to_file_uri(r"C:\OldMachine\demo-oracle", "windows")]),
+                    "project_id": remote_pid,
+                    "parent_conversation_id": "",
+                    "raw_summary_hex": blob_bytes.hex(),
+                },
+            }
+            (src_conv / "conv-meta.json").write_text(json.dumps(meta_obj), encoding="utf-8")
+
+            local_projs_a = discover_local_projects(paths_a, cfg_a)
+            res_a = import_conversation_dir(paths_a, cfg_a, src_conv, local_projs_a)
+            self.assertEqual(res_a["action"], "imported")
+            self.assertTrue(res_a["projectCreated"])
+            self.assertEqual(res_a["projectId"], remote_pid)
+
+            reg_file = paths_a.projects_dir / f"{remote_pid}.json"
+            self.assertTrue(reg_file.exists())
+            reg_json = json.loads(reg_file.read_text(encoding="utf-8"))
+            self.assertEqual(reg_json["id"], remote_pid)
+            self.assertEqual(reg_json["name"], "demo-oracle")
+            gf = reg_json["projectResources"]["resources"][0]["gitFolder"]
+            self.assertEqual(gf["folderUri"], path_to_file_uri(proj_a, cfg_a.get("os")))
+            self.assertEqual(gf["defaultBranch"], "main")
+            self.assertTrue(reg_json["permissionGrants"]["v2Migrated"])
+
+            # Scenario B: Target machine already has a registered project with a different UUID -> reuse & remap
+            home_b = root / "home_b"
+            paths_b = SyncPaths.discover(home_dir=home_b)
+            cfg_b = load_sync_config(paths_b)
+            cfg_b["projectBindings"] = {"demo-oracle": str(proj_a)}
+            save_sync_config(paths_b, cfg_b)
+
+            paths_b.projects_dir.mkdir(parents=True, exist_ok=True)
+            (paths_b.projects_dir / f"{local_pid_existing}.json").write_text(
+                json.dumps({
+                    "id": local_pid_existing,
+                    "name": "demo-oracle",
+                    "projectResources": {"resources": [{"gitFolder": {"folderUri": path_to_file_uri(proj_a, cfg_b.get("os")), "defaultBranch": "main"}}]},
+                    "permissionGrants": {"permissionGrants": {}, "v2Migrated": True},
+                }),
+                encoding="utf-8",
+            )
+            paths_b.conversation_summaries_db.parent.mkdir(parents=True, exist_ok=True)
+            sconn_b = sqlite3.connect(str(paths_b.conversation_summaries_db))
+            sconn_b.execute(
+                "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, step_count INTEGER, last_modified_time TEXT, workspace_uris TEXT, project_id TEXT, parent_conversation_id TEXT, raw_summary BLOB)"
+            )
+            sconn_b.commit()
+            sconn_b.close()
+
+            local_projs_b = discover_local_projects(paths_b, cfg_b)
+            res_b = import_conversation_dir(paths_b, cfg_b, src_conv, local_projs_b)
+            self.assertEqual(res_b["action"], "imported")
+            self.assertFalse(res_b["projectCreated"])
+            self.assertEqual(res_b["projectId"], local_pid_existing)
+            self.assertFalse((paths_b.projects_dir / f"{remote_pid}.json").exists())
+
+            sconn_b = sqlite3.connect(str(paths_b.conversation_summaries_db))
+            row_b = sconn_b.execute("SELECT project_id, raw_summary FROM conversation_summaries WHERE conversation_id = ?", (conv_id,)).fetchone()
+            sconn_b.close()
+            self.assertEqual(row_b[0], local_pid_existing)
+            self.assertIn(local_pid_existing.encode("utf-8"), bytes(row_b[1]))
+            self.assertNotIn(remote_pid.encode("utf-8"), bytes(row_b[1]))
+
+            cdb_b = sqlite3.connect(str(paths_b.conversations_dir / f"{conv_id}.db"))
+            blob_b = cdb_b.execute("SELECT data FROM trajectory_metadata_blob WHERE id = 1").fetchone()[0]
+            cdb_b.close()
+            self.assertIn(local_pid_existing.encode("utf-8"), bytes(blob_b))
+            self.assertNotIn(remote_pid.encode("utf-8"), bytes(blob_b))
+
+            # Scenario C & D: Non-Git folder + healing pre-existing orphaned conversations
+            home_c = root / "home_c"
+            non_git_dir = root / "notes-folder"
+            non_git_dir.mkdir()
+            paths_c = SyncPaths.discover(home_dir=home_c)
+            cfg_c = load_sync_config(paths_c)
+            cfg_c["projectBindings"] = {"notes": str(non_git_dir)}
+            save_sync_config(paths_c, cfg_c)
+
+            paths_c.conversation_summaries_db.parent.mkdir(parents=True, exist_ok=True)
+            sconn_c = sqlite3.connect(str(paths_c.conversation_summaries_db))
+            sconn_c.execute(
+                "CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, title TEXT, step_count INTEGER, last_modified_time TEXT, workspace_uris TEXT, project_id TEXT, parent_conversation_id TEXT, raw_summary BLOB)"
+            )
+            sconn_c.execute(
+                "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (conv_id, "Notes Chat", 5, "2026-12-03T10:00:00Z", json.dumps([path_to_file_uri(non_git_dir, cfg_c.get("os"))]), remote_pid, "", blob_bytes),
+            )
+            sconn_c.commit()
+            sconn_c.close()
+
+            local_projs_c = discover_local_projects(paths_c, cfg_c)
+            healed = ensure_synced_projects_registered(paths_c, cfg_c, local_projs_c)
+            self.assertEqual(len(healed), 1)
+            self.assertTrue(healed[0]["created"])
+            self.assertEqual(healed[0]["projectId"], remote_pid)
+            non_git_json = json.loads((paths_c.projects_dir / f"{remote_pid}.json").read_text(encoding="utf-8"))
+            self.assertEqual(non_git_json["projectResources"]["resources"][0]["folderUri"], path_to_file_uri(non_git_dir, cfg_c.get("os")))
+
+    def test_global_conversations_view_dir_fallback_and_mcp_fresh_bridge(self) -> None:
+        import mcp_server
+        from agy_sync.conv_sync import build_global_conversations_view
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            paths = SyncPaths.discover(home_dir=home)
+            cfg = load_sync_config(paths)
+            cfg["transport"] = "git-repo"
+            cfg["selectedGlobalConversations"] = ["conv-global-1"]
+            save_sync_config(paths, cfg)
+
+            # Remote cache has _global conv-meta.json on disk even if conversations-index.json is empty
+            gdir = paths.plugin_data_dir / "git-sync-repo" / "AntigravitySync" / "conversations" / "_global" / "conv-global-1"
+            gdir.mkdir(parents=True, exist_ok=True)
+            (gdir / "conv-meta.json").write_text(
+                json.dumps({
+                    "conversationId": "conv-global-1",
+                    "canonicalProjectId": "",
+                    "row": {
+                        "conversation_id": "conv-global-1",
+                        "title": "Cloud Global Chat",
+                        "step_count": 12,
+                        "last_modified_time": "2026-12-03T11:00:00Z",
+                        "parent_conversation_id": "",
+                    },
+                }),
+                encoding="utf-8",
+            )
+            idx_path = paths.plugin_data_dir / "git-sync-repo" / "AntigravitySync" / "conversations-index.json"
+            idx_path.write_text(json.dumps({"schemaVersion": 2, "conversations": {}}), encoding="utf-8")
+
+            view = build_global_conversations_view(paths, cfg)
+            self.assertEqual(view["counts"]["total"], 1)
+            self.assertEqual(view["counts"]["remoteOnly"], 1)
+            self.assertEqual(view["conversations"][0]["title"], "Cloud Global Chat")
+
+            # MCP fresh subprocess bridge must return globalConversationsView accurately
+            old_env = {k: os.environ.get(k) for k in ("PLUGIN_DATA", "HOME", "USERPROFILE")}
+            os.environ["PLUGIN_DATA"] = str(paths.plugin_data_dir)
+            os.environ["HOME"] = str(home)
+            os.environ["USERPROFILE"] = str(home)
+            try:
+                res = mcp_server._dispatch_panel_fresh("state", {}, paths)
+            finally:
+                for k, v in old_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["globalConversationsView"]["counts"]["total"], 1)
+            self.assertEqual(res["globalConversationsView"]["counts"]["remoteOnly"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
