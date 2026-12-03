@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import difflib
 import hashlib
 import json
 import os
@@ -461,6 +462,199 @@ def resolve_remote_deletion(
     }
 
 
+def _read_remote_item_files(
+    paths: SyncPaths,
+    sync_config: dict[str, Any],
+    item_key: str,
+    staging_dir: str | Path | None = None,
+) -> tuple[dict[str, bytes] | None, str]:
+    """Read remote files for item_key from unpacked Git tree or config-bundle.tar.gz."""
+    if staging_dir:
+        pull_dir = Path(staging_dir).expanduser()
+    else:
+        pull_dir = resolve_remote_cache_dir(paths, sync_config)
+        if (
+            not (pull_dir / "tree").exists()
+            and not (pull_dir / "config-bundle.tar.gz").exists()
+            and pull_dir != paths.staging_pull_dir
+        ):
+            pull_dir = paths.staging_pull_dir
+
+    sample = item_key_to_logical_sample(item_key)
+    if not sample:
+        return None, f"Unsupported itemKey: {item_key}"
+
+    tree_dir = pull_dir / "tree"
+    cfg_bundle = pull_dir / "config-bundle.tar.gz"
+    user_ignores = list(sync_config.get("ignorePatterns") or [])
+    out: dict[str, bytes] = {}
+
+    if tree_dir.exists():
+        if item_key.startswith("rule:"):
+            src_f = safe_join(tree_dir, sample)
+            if src_f is not None and src_f.exists() and src_f.is_file():
+                out[Path(sample).name] = src_f.read_bytes()
+        else:
+            logical_dir = sample.rsplit("/", 1)[0]
+            src_dir = safe_join(tree_dir, logical_dir)
+            if src_dir is not None and src_dir.exists() and src_dir.is_dir():
+                for f in sorted(src_dir.rglob("*")):
+                    if not f.is_file():
+                        continue
+                    rel = f.relative_to(src_dir).as_posix()
+                    excluded, _ = is_excluded(f"{logical_dir}/{rel}", user_ignores)
+                    if not excluded:
+                        out[rel] = f.read_bytes()
+        return out, ""
+
+    if cfg_bundle.exists():
+        match_prefix = f"files/{sample}" if item_key.startswith("rule:") else f"files/{sample.rsplit('/', 1)[0]}/"
+        with tarfile.open(cfg_bundle, "r:gz") as tar:
+            for m in tar.getmembers():
+                if not is_safe_tar_member(m):
+                    continue
+                if item_key.startswith("rule:") and m.name == match_prefix:
+                    out[Path(sample).name] = tar.extractfile(m).read()
+                elif not item_key.startswith("rule:") and m.name.startswith(match_prefix):
+                    rel = m.name[len(match_prefix):]
+                    if rel and ".." not in rel.split("/"):
+                        out[rel] = tar.extractfile(m).read()
+        return out, ""
+
+    return None, f"No remote cache (tree/ or config-bundle.tar.gz) found at {pull_dir}"
+
+
+def _is_binary_bytes(data: bytes | None) -> bool:
+    if not data:
+        return False
+    if b"\x00" in data[:8192]:
+        return True
+    try:
+        data.decode("utf-8")
+        return False
+    except UnicodeDecodeError:
+        return True
+
+
+def build_file_diff_entry(
+    rel: str,
+    local_bytes: bytes | None,
+    remote_bytes: bytes | None,
+    max_diff_lines: int = 300,
+) -> dict[str, Any]:
+    """Build a structured unified-diff entry comparing remote (cloud) vs local bytes."""
+    if local_bytes is not None and remote_bytes is not None:
+        status = "modified"
+    elif local_bytes is not None:
+        status = "local_only"
+    else:
+        status = "remote_only"
+
+    is_bin = _is_binary_bytes(local_bytes) or _is_binary_bytes(remote_bytes)
+    added = 0
+    removed = 0
+    truncated = False
+    diff_lines: list[str] = []
+
+    if not is_bin:
+        rem_lines = (remote_bytes or b"").decode("utf-8", errors="replace").splitlines()
+        loc_lines = (local_bytes or b"").decode("utf-8", errors="replace").splitlines()
+        raw_diff = list(
+            difflib.unified_diff(
+                rem_lines,
+                loc_lines,
+                fromfile=f"cloud/{rel}",
+                tofile=f"local/{rel}",
+                lineterm="",
+                n=3,
+            )
+        )
+        for line in raw_diff:
+            if line.startswith("+") and not line.startswith("+++"):
+                added += 1
+            elif line.startswith("-") and not line.startswith("---"):
+                removed += 1
+        if len(raw_diff) > max_diff_lines:
+            truncated = True
+            diff_lines = raw_diff[:max_diff_lines]
+        else:
+            diff_lines = raw_diff
+
+    return {
+        "path": rel,
+        "status": status,
+        "isBinary": is_bin,
+        "localSize": len(local_bytes) if local_bytes is not None else 0,
+        "remoteSize": len(remote_bytes) if remote_bytes is not None else 0,
+        "addedLines": added,
+        "removedLines": removed,
+        "truncated": truncated,
+        "diffLines": diff_lines,
+    }
+
+
+def diff_reconcile_item(
+    paths: SyncPaths,
+    sync_config: dict[str, Any],
+    item_key: str,
+    staging_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Compute file-level diffs between local and remote versions of a Skill/Plugin/Rule."""
+    target = item_key_to_local_path(paths, item_key)
+    if target is None:
+        return {"ok": False, "error": f"Unsupported itemKey: {item_key}"}
+    if item_key.startswith("marketplace-plugin:"):
+        return {"ok": False, "error": "Marketplace plugins sync manifest & enabled state only."}
+
+    remote_map, err = _read_remote_item_files(paths, sync_config, item_key, staging_dir=staging_dir)
+    if remote_map is None:
+        return {"ok": False, "error": err}
+
+    user_ignores = list(sync_config.get("ignorePatterns") or [])
+    local_map: dict[str, bytes] = {}
+    if target.exists():
+        if target.is_file():
+            local_map[target.name] = target.read_bytes()
+        elif target.is_dir():
+            sample = item_key_to_logical_sample(item_key)
+            logical_dir = sample.rsplit("/", 1)[0]
+            for f in sorted(target.rglob("*")):
+                if not f.is_file():
+                    continue
+                rel = f.relative_to(target).as_posix()
+                excluded, _ = is_excluded(f"{logical_dir}/{rel}", user_ignores)
+                if not excluded:
+                    local_map[rel] = f.read_bytes()
+
+    entries: list[dict[str, Any]] = []
+    counts = {"modified": 0, "localOnly": 0, "remoteOnly": 0, "total": 0}
+    for rel in sorted(set(local_map.keys()) | set(remote_map.keys())):
+        lb = local_map.get(rel)
+        rb = remote_map.get(rel)
+        if lb is not None and rb is not None:
+            if hashlib.sha256(lb).hexdigest() == hashlib.sha256(rb).hexdigest():
+                continue
+        entry = build_file_diff_entry(rel, lb, rb)
+        entries.append(entry)
+        counts["total"] += 1
+        if entry["status"] == "modified":
+            counts["modified"] += 1
+        elif entry["status"] == "local_only":
+            counts["localOnly"] += 1
+        else:
+            counts["remoteOnly"] += 1
+
+    order = {"modified": 0, "local_only": 1, "remote_only": 2}
+    entries.sort(key=lambda e: (order.get(e["status"], 9), e["path"]))
+    return {
+        "ok": True,
+        "mode": "item",
+        "itemKey": item_key,
+        "counts": counts,
+        "files": entries,
+    }
+
+
 def resolve_item_conflict(
     paths: SyncPaths,
     sync_config: dict[str, Any],
@@ -468,7 +662,7 @@ def resolve_item_conflict(
     choice: str,
     staging_dir: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Resolve a conflicted item by keeping local or applying remote version from staged bundle."""
+    """Resolve a conflicted item by keeping local or applying remote version from staged bundle or Git tree."""
     target = item_key_to_local_path(paths, item_key)
     if target is None:
         return {"ok": False, "error": f"Unsupported itemKey: {item_key}"}
@@ -485,49 +679,34 @@ def resolve_item_conflict(
     if choice != "use_remote":
         return {"ok": False, "error": f"Unknown conflict choice: {choice}"}
 
-    if staging_dir:
-        pull_dir = Path(staging_dir).expanduser()
-    else:
-        pull_dir = resolve_remote_cache_dir(paths, sync_config)
-        if not (pull_dir / "config-bundle.tar.gz").exists() and pull_dir != paths.staging_pull_dir:
-            pull_dir = paths.staging_pull_dir
-
-    cfg_bundle = pull_dir / "config-bundle.tar.gz"
-    if not cfg_bundle.exists():
-        return {"ok": False, "error": f"Staged config-bundle.tar.gz not found at {cfg_bundle}"}
+    remote_map, err = _read_remote_item_files(paths, sync_config, item_key, staging_dir=staging_dir)
+    if remote_map is None:
+        return {"ok": False, "error": err}
 
     snap_targets = (
         [target] if target.is_file() else ([f for f in target.rglob("*") if f.is_file()] if target.exists() else [])
     )
     snap_id = create_snapshot(paths, f"resolve-{target.name}", snap_targets)
 
-    sample = item_key_to_logical_sample(item_key)
-    if item_key.startswith("rule:"):
-        match_prefix = f"files/{sample}"
-    else:
-        match_prefix = f"files/{sample.rsplit('/', 1)[0]}/"
-
     restored = 0
-    with tarfile.open(cfg_bundle, "r:gz") as tar:
-        for m in tar.getmembers():
-            if not is_safe_tar_member(m):
+    if item_key.startswith("rule:"):
+        data = next(iter(remote_map.values()), None)
+        if data is not None:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            tmp = target.with_name(f"{target.name}.{os.getpid()}.agy-sync.tmp")
+            tmp.write_bytes(data)
+            os.replace(tmp, target)
+            restored = 1
+    else:
+        for rel, data in remote_map.items():
+            dst = safe_join(target, rel)
+            if dst is None:
                 continue
-            if item_key.startswith("rule:") and m.name == match_prefix:
-                target.parent.mkdir(parents=True, exist_ok=True)
-                tmp = target.with_name(f"{target.name}.{os.getpid()}.agy-sync.tmp")
-                tmp.write_bytes(tar.extractfile(m).read())
-                os.replace(tmp, target)
-                restored += 1
-            elif not item_key.startswith("rule:") and m.name.startswith(match_prefix):
-                rel = m.name[len(match_prefix):]
-                dst = safe_join(target, rel)
-                if dst is None:
-                    continue
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                tmp = dst.with_name(f"{dst.name}.{os.getpid()}.agy-sync.tmp")
-                tmp.write_bytes(tar.extractfile(m).read())
-                os.replace(tmp, dst)
-                restored += 1
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            tmp = dst.with_name(f"{dst.name}.{os.getpid()}.agy-sync.tmp")
+            tmp.write_bytes(data)
+            os.replace(tmp, dst)
+            restored += 1
 
     return {"ok": True, "itemKey": item_key, "choice": "use_remote", "snapshotId": snap_id, "restoredFiles": restored}
 

@@ -74,7 +74,7 @@
         </div>
 
         <div class="stats-grid">
-          <div class="stat-card"><div class="stat-label" data-i18n="statPendingLabel">待推送本地变更</div><div id="statPending" class="stat-val">-</div></div>
+          <div id="statPendingCard" class="stat-card"><div class="stat-label" data-i18n="statPendingLabel">待推送本地变更</div><div id="statPending" class="stat-val">-</div><div id="statPendingHint" class="stat-action-hint hidden"></div></div>
           <div class="stat-card"><div class="stat-label" data-i18n="statTrackedLabel">已跟踪配置/记忆</div><div id="statTracked" class="stat-val">-</div></div>
           <div class="stat-card"><div class="stat-label" data-i18n="statPullLabel">上次拉取</div><div id="statPull" class="stat-val small">-</div></div>
           <div class="stat-card"><div class="stat-label" data-i18n="statPushLabel">上次推送</div><div id="statPush" class="stat-val small">-</div></div>
@@ -408,6 +408,20 @@
         <h3 id="modalTitle"></h3>
         <p id="modalBody" class="hint"></p>
         <div id="modalActions" class="modal-actions"></div>
+      </div>
+    </div>
+    <div id="diffModalBackdrop" class="modal-backdrop hidden">
+      <div class="modal-dialog diff-modal-dialog" role="dialog" aria-modal="true">
+        <div class="diff-modal-head">
+          <div>
+            <h3 id="diffModalTitle"></h3>
+            <div id="diffModalCounts" class="summary-chips" style="margin-bottom:0;"></div>
+          </div>
+          <button id="diffModalCloseBtn" class="btn sm" type="button">×</button>
+        </div>
+        <div id="diffFileList" class="diff-file-list"></div>
+        <div id="diffCodeArea" class="diff-viewer"></div>
+        <div id="diffModalActions" class="modal-actions" style="margin-top:0;"></div>
       </div>
     </div>
   </div>

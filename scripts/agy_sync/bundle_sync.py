@@ -36,6 +36,7 @@ from .paths import SyncPaths, is_safe_tar_member, resolve_remote_cache_dir, safe
 from .progress import update_progress
 from .project_matcher import compute_shared_projects, discover_local_projects
 from .reconcile import (
+    build_file_diff_entry,
     build_local_items_manifest,
     compute_local_tombstones,
     excluded_items_to_ignore_patterns,
@@ -185,6 +186,71 @@ def scan_local_state(paths: SyncPaths, sync_config: dict[str, Any]) -> dict[str,
         "pendingLocalChangesCount": len(changed_files),
         "pendingLocalChangesSample": changed_files[:20],
         "localProjects": list(local_projects.values()),
+    }
+
+
+def diff_pending_local_changes(paths: SyncPaths, sync_config: dict[str, Any], limit: int = 50) -> dict[str, Any]:
+    """Compute file-level diffs for pending local config/memory changes against remote cache."""
+    prev_hashes: dict[str, str] = sync_config.get("lastSyncedHashes") or {}
+    cfg_files = _collect_config_files(paths, sync_config)
+    mem_files = _collect_memory_files(paths, sync_config)
+
+    changed_items: list[tuple[str, Path]] = []
+    for logical, abs_path in cfg_files + mem_files:
+        h = sha256_bytes(abs_path.read_bytes())
+        if prev_hashes.get(logical) != h:
+            changed_items.append((logical, abs_path))
+
+    pull_dir = resolve_remote_cache_dir(paths, sync_config)
+    if (
+        not (pull_dir / "tree").exists()
+        and not (pull_dir / "config-bundle.tar.gz").exists()
+        and pull_dir != paths.staging_pull_dir
+    ):
+        pull_dir = paths.staging_pull_dir
+
+    tree_dir = pull_dir / "tree"
+    tar_cache: dict[str, bytes] = {}
+    if not tree_dir.exists():
+        for bname in ("config-bundle.tar.gz", "memories-bundle.tar.gz"):
+            bpath = pull_dir / bname
+            if not bpath.exists():
+                continue
+            try:
+                with tarfile.open(bpath, "r:gz") as tar:
+                    for m in tar.getmembers():
+                        if is_safe_tar_member(m) and m.name.startswith("files/"):
+                            tar_cache[m.name[len("files/"):]] = tar.extractfile(m).read()
+            except Exception:
+                pass
+
+    entries: list[dict[str, Any]] = []
+    counts = {"modified": 0, "localOnly": 0, "remoteOnly": 0, "total": 0}
+    for logical, abs_path in changed_items[:limit]:
+        loc_bytes = abs_path.read_bytes()
+        rem_bytes: bytes | None = None
+        if tree_dir.exists():
+            rf = safe_join(tree_dir, logical)
+            if rf is not None and rf.exists() and rf.is_file():
+                rem_bytes = rf.read_bytes()
+        else:
+            rem_bytes = tar_cache.get(logical)
+        entry = build_file_diff_entry(logical, loc_bytes, rem_bytes)
+        entries.append(entry)
+        counts["total"] += 1
+        if entry["status"] == "modified":
+            counts["modified"] += 1
+        elif entry["status"] == "local_only":
+            counts["localOnly"] += 1
+        else:
+            counts["remoteOnly"] += 1
+
+    return {
+        "ok": True,
+        "mode": "pending",
+        "counts": counts,
+        "totalChanged": len(changed_items),
+        "files": entries,
     }
 
 

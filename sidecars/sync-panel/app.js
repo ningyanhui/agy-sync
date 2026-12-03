@@ -155,6 +155,13 @@ const I18N = {
     batchSelectAllGlobal: '全选当前',
     batchDeselectAllGlobal: '全不选',
     noGlobalConvs: '暂无无项目（全局）会话。',
+    viewDiffBtn: '查看差异',
+    diffPendingHint: '点击查看变更详情 ›',
+    diffTitlePending: '待推送的本地变更详情',
+    diffLoading: '正在计算文件差异...',
+    diffEmpty: '当前没有文件内容差异（可能是元数据时间戳更新，刷新后即可同步）。',
+    diffBinary: '二进制文件无法文本对比',
+    diffTruncated: '差异内容过长，仅展示前 300 行。',
   },
   en: {
     loadingSubtitle: 'Loading sync status...',
@@ -312,6 +319,13 @@ const I18N = {
     batchSelectAllGlobal: 'Select Visible',
     batchDeselectAllGlobal: 'Deselect Visible',
     noGlobalConvs: 'No non-project (global) conversations found.',
+    viewDiffBtn: 'View Diff',
+    diffPendingHint: 'Click to inspect changes ›',
+    diffTitlePending: 'Pending Local Changes',
+    diffLoading: 'Computing file diffs...',
+    diffEmpty: 'No file content differences found (metadata/mtime only).',
+    diffBinary: 'Binary file — text diff unavailable',
+    diffTruncated: 'Diff output truncated to the first 300 lines.',
   },
 };
 
@@ -347,6 +361,8 @@ const ROUTE_TO_ACTION = {
   '/api/deps-check': 'deps_check',
   '/api/deps-install': 'deps_install',
   '/api/rollback': 'rollback',
+  '/api/diff-item': 'diff_item',
+  '/api/diff-pending': 'diff_pending',
 };
 
 let currentState = null;
@@ -456,7 +472,15 @@ function renderState(state) {
     ? t('subtitleOn', modeLabel)
     : t('subtitleOff');
 
-  document.getElementById('statPending').textContent = `${st.pendingLocalChangesCount ?? 0} ${t('unitItems')}`;
+  const pendingCnt = st.pendingLocalChangesCount ?? 0;
+  document.getElementById('statPending').textContent = `${pendingCnt} ${t('unitItems')}`;
+  const pendingCard = document.getElementById('statPendingCard');
+  const pendingHint = document.getElementById('statPendingHint');
+  if (pendingCard && pendingHint) {
+    pendingCard.classList.toggle('clickable', pendingCnt > 0);
+    pendingHint.textContent = t('diffPendingHint');
+    pendingHint.classList.toggle('hidden', pendingCnt <= 0);
+  }
   document.getElementById('statTracked').textContent = `${(st.trackedConfigFiles ?? 0) + (st.trackedMemoryFiles ?? 0)} ${t('unitFiles')}`;
   document.getElementById('statPull').textContent = st.lastPullAt || t('neverPulled');
   document.getElementById('statPush').textContent = st.lastPushAt || t('neverPushed');
@@ -541,8 +565,11 @@ function renderSecrets(state) {
   const badge = document.getElementById('secretsBadge');
   if (badge) {
     const cnt = sv.allowedCount || 0;
-    badge.textContent = String(cnt);
-    badge.classList.toggle('hidden', !sv.enabled && cnt === 0);
+    const needsPassAlert = (sv.enabled && sv.remoteEncrypted && !sv.hasPassphrase) ||
+      Boolean(state.progress?.summary?.pull?.secrets?.needsPassphrase);
+    badge.textContent = needsPassAlert && cnt === 0 ? '!' : String(cnt);
+    badge.className = `pill-count ${needsPassAlert ? 'danger' : 'info'}`;
+    badge.classList.toggle('hidden', !needsPassAlert && (!sv.enabled || cnt === 0));
   }
 
   const toggle = document.getElementById('secretsModuleToggle');
@@ -698,6 +725,143 @@ function openModal({ title, body, buttons }) {
 document.getElementById('modalBackdrop')?.addEventListener('click', (e) => {
   if (e.target?.id === 'modalBackdrop') closeModal();
 });
+
+function closeDiffModal() {
+  document.getElementById('diffModalBackdrop')?.classList.add('hidden');
+}
+
+document.getElementById('diffModalCloseBtn')?.addEventListener('click', closeDiffModal);
+document.getElementById('diffModalBackdrop')?.addEventListener('click', (e) => {
+  if (e.target?.id === 'diffModalBackdrop') closeDiffModal();
+});
+
+document.getElementById('statPendingCard')?.addEventListener('click', () => {
+  const cnt = currentState?.status?.pendingLocalChangesCount ?? 0;
+  if (cnt > 0) {
+    openDiffModal({ mode: 'pending', title: t('diffTitlePending'), isConflict: false });
+  }
+});
+
+async function openDiffModal({ mode, itemKey = '', title = '', isConflict = false }) {
+  const backdrop = document.getElementById('diffModalBackdrop');
+  const titleEl = document.getElementById('diffModalTitle');
+  const countsEl = document.getElementById('diffModalCounts');
+  const fileListEl = document.getElementById('diffFileList');
+  const codeEl = document.getElementById('diffCodeArea');
+  const actionsEl = document.getElementById('diffModalActions');
+  if (!backdrop || !titleEl || !countsEl || !fileListEl || !codeEl || !actionsEl) return;
+
+  const zh = activeLang() === 'zh';
+  titleEl.textContent = title || (mode === 'pending' ? t('diffTitlePending') : itemKey);
+  countsEl.innerHTML = '';
+  fileListEl.innerHTML = '';
+  codeEl.innerHTML = `<div class="diff-line meta">${escapeHtml(t('diffLoading'))}</div>`;
+  actionsEl.innerHTML = '';
+  backdrop.classList.remove('hidden');
+
+  const closeBtn = document.createElement('button');
+  closeBtn.className = 'btn';
+  closeBtn.textContent = zh ? '关闭' : 'Close';
+  closeBtn.addEventListener('click', closeDiffModal);
+
+  if (isConflict && itemKey) {
+    const keepBtn = document.createElement('button');
+    keepBtn.className = 'btn';
+    keepBtn.textContent = t('keepLocal');
+    keepBtn.addEventListener('click', async () => {
+      try {
+        const next = await api('/api/resolve-item', { kind: 'conflict', itemKey, action: 'keep_local' });
+        closeDiffModal();
+        renderState(next);
+        showToast(zh ? '已保留本机' : 'Kept local');
+      } catch (e) { showToast(e.message); }
+    });
+    const remBtn = document.createElement('button');
+    remBtn.className = 'btn primary';
+    remBtn.textContent = t('useRemote');
+    remBtn.addEventListener('click', async () => {
+      try {
+        const next = await api('/api/resolve-item', { kind: 'conflict', itemKey, action: 'use_remote' });
+        closeDiffModal();
+        renderState(next);
+        showToast(zh ? '已采用云端' : 'Applied cloud');
+      } catch (e) { showToast(e.message); }
+    });
+    actionsEl.appendChild(keepBtn);
+    actionsEl.appendChild(remBtn);
+  }
+  actionsEl.appendChild(closeBtn);
+
+  try {
+    const res = mode === 'pending'
+      ? await api('/api/diff-pending', {})
+      : await api('/api/diff-item', { itemKey });
+    if (!res?.ok) {
+      codeEl.innerHTML = `<div class="diff-line del">${escapeHtml(res?.error || 'Failed to load diff')}</div>`;
+      return;
+    }
+
+    const c = res.counts || {};
+    countsEl.innerHTML = [
+      [`${zh ? '修改' : 'Modified'}: ${c.modified || 0}`, 'warn'],
+      [`${zh ? '仅本机' : 'Local Only'}: ${c.localOnly || 0}`, 'ok'],
+      [`${zh ? '仅云端' : 'Cloud Only'}: ${c.remoteOnly || 0}`, 'muted'],
+    ].map(([lbl, cls]) => `<span class="badge ${cls}">${escapeHtml(lbl)}</span>`).join('');
+
+    const files = res.files || [];
+    if (!files.length) {
+      codeEl.innerHTML = `<div class="diff-line meta">${escapeHtml(t('diffEmpty'))}</div>`;
+      return;
+    }
+
+    const renderFile = (idx) => {
+      fileListEl.querySelectorAll('.diff-file-btn').forEach((b, i) => b.classList.toggle('active', i === idx));
+      const f = files[idx];
+      if (!f) return;
+      if (f.isBinary) {
+        codeEl.innerHTML = `<div class="diff-line meta">${escapeHtml(t('diffBinary'))} (cloud: ${f.remoteSize} B, local: ${f.localSize} B)</div>`;
+        return;
+      }
+      const linesHtml = (f.diffLines || []).map((ln) => {
+        let cls = 'diff-line';
+        if (ln.startsWith('@@')) cls += ' hunk';
+        else if (ln.startsWith('+++') || ln.startsWith('---')) cls += ' meta';
+        else if (ln.startsWith('+')) cls += ' add';
+        else if (ln.startsWith('-')) cls += ' del';
+        return `<div class="${cls}">${escapeHtml(ln || ' ')}</div>`;
+      }).join('');
+      const truncNote = f.truncated ? `<div class="diff-line meta">${escapeHtml(t('diffTruncated'))}</div>` : '';
+      codeEl.innerHTML = (linesHtml || `<div class="diff-line meta">${escapeHtml(t('diffEmpty'))}</div>`) + truncNote;
+    };
+
+    const statusMap = {
+      modified: [zh ? '有修改' : 'modified', 'warn'],
+      local_only: [zh ? '仅本机' : 'local', 'ok'],
+      remote_only: [zh ? '仅云端' : 'cloud', 'muted'],
+    };
+
+    fileListEl.innerHTML = files.map((f, idx) => {
+      const [sLbl, sCls] = statusMap[f.status] || [f.status, 'muted'];
+      const statTxt = f.isBinary ? 'bin' : `+${f.addedLines || 0}/-${f.removedLines || 0}`;
+      return `
+        <button type="button" class="diff-file-btn" data-diff-idx="${idx}">
+          <span class="diff-file-name">${escapeHtml(f.path)}</span>
+          <span class="diff-file-meta">
+            <span class="badge ${sCls}">${escapeHtml(sLbl)}</span>
+            <span class="badge muted">${escapeHtml(statTxt)}</span>
+          </span>
+        </button>
+      `;
+    }).join('');
+
+    fileListEl.querySelectorAll('.diff-file-btn').forEach((btn) => {
+      btn.addEventListener('click', () => renderFile(Number(btn.dataset.diffIdx)));
+    });
+    renderFile(0);
+  } catch (e) {
+    codeEl.innerHTML = `<div class="diff-line del">${escapeHtml(e.message)}</div>`;
+  }
+}
 
 function renderDevices(state) {
   const listEl = document.getElementById('devicesList');
@@ -974,6 +1138,7 @@ function renderReconcile(rec) {
               <div class="row-sub">${escapeHtml(c.itemKey)}</div>
             </div>
             <div class="btn-group">
+              <button class="btn" data-diff-item="${escapeHtml(c.itemKey)}" data-diff-title="${escapeHtml(c.name)}" data-diff-conflict="true">${escapeHtml(t('viewDiffBtn'))}</button>
               <button class="btn" data-resolve="conflict" data-key="${escapeHtml(c.itemKey)}" data-action="keep_local">${escapeHtml(t('keepLocal'))}</button>
               <button class="btn primary" data-resolve="conflict" data-key="${escapeHtml(c.itemKey)}" data-action="use_remote">${escapeHtml(t('useRemote'))}</button>
             </div>
@@ -982,6 +1147,17 @@ function renderReconcile(rec) {
       </div>
     </div>
   `;
+
+  document.querySelectorAll('button[data-diff-item]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      openDiffModal({
+        mode: 'item',
+        itemKey: btn.dataset.diffItem,
+        title: btn.dataset.diffTitle || btn.dataset.diffItem,
+        isConflict: btn.dataset.diffConflict === 'true',
+      });
+    });
+  });
 
   document.querySelectorAll('button[data-resolve]').forEach((btn) => {
     btn.addEventListener('click', async () => {
@@ -1034,6 +1210,10 @@ function renderReconcile(rec) {
       : items.map((it) => {
           const [label, cls] = dict.status[it.status] || [it.status, 'muted'];
           const canRemoteDel = ['synced', 'remote_only', 'conflict'].includes(it.status);
+          const canDiff = it.kind !== 'marketplace-plugin' && ['conflict', 'local_only', 'remote_only'].includes(it.status);
+          const diffBtn = canDiff
+            ? `<button class="btn sm" data-diff-item="${escapeHtml(it.itemKey)}" data-diff-title="${escapeHtml(it.name)}" data-diff-conflict="${it.status === 'conflict' ? 'true' : 'false'}">${escapeHtml(t('viewDiffBtn'))}</button>`
+            : '';
           const delBtn = canRemoteDel
             ? `<button class="btn sm danger-outline" data-remote-delete="${escapeHtml(it.itemKey)}" data-item-name="${escapeHtml(it.name)}" data-item-status="${escapeHtml(it.status)}" data-item-kind="${escapeHtml(it.kind)}">${escapeHtml(t('remoteDeleteBtn'))}</button>`
             : '';
@@ -1048,6 +1228,7 @@ function renderReconcile(rec) {
                 <div class="row-sub">${escapeHtml(it.itemKey)}</div>
               </div>
               <div class="row-actions">
+                ${diffBtn}
                 ${delBtn}
                 <label class="switch-wrap">
                   <span class="switch-label">${escapeHtml(it.excluded ? t('localOnlySwitch') : t('participateSync'))}</span>
@@ -1058,6 +1239,17 @@ function renderReconcile(rec) {
             </div>
           `;
         }).join('');
+
+    listEl.querySelectorAll('button[data-diff-item]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        openDiffModal({
+          mode: 'item',
+          itemKey: btn.dataset.diffItem,
+          title: btn.dataset.diffTitle || btn.dataset.diffItem,
+          isConflict: btn.dataset.diffConflict === 'true',
+        });
+      });
+    });
 
     listEl.querySelectorAll('button[data-remote-delete]').forEach((btn) => {
       btn.addEventListener('click', () => {

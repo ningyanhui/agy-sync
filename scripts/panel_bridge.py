@@ -15,7 +15,7 @@ SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-from agy_sync.bundle_sync import apply_pull, prepare_push, scan_local_state  # noqa: E402
+from agy_sync.bundle_sync import apply_pull, diff_pending_local_changes, prepare_push, scan_local_state  # noqa: E402
 from agy_sync.config_store import load_sync_config, save_sync_config, utc_now_iso  # noqa: E402
 from agy_sync.conv_sync import build_global_conversations_view  # noqa: E402
 from agy_sync.deps_provisioner import check_dependencies, install_dependencies  # noqa: E402
@@ -26,6 +26,7 @@ from agy_sync.project_matcher import build_projects_view, discover_local_project
 from agy_sync.reconcile import (  # noqa: E402
     cancel_pending_device_removal,
     cancel_pending_remote_delete,
+    diff_reconcile_item,
     list_connected_devices,
     queue_remote_device_removal,
     queue_remote_item_delete,
@@ -600,6 +601,12 @@ def dispatch(action: str, args: dict[str, Any], paths: SyncPaths | None = None) 
         state = _build_state(paths)
         state["actionResult"] = res
         return state
+
+    if action == "diff_item":
+        return diff_reconcile_item(paths, cfg, str(args.get("itemKey") or ""))
+
+    if action == "diff_pending":
+        return diff_pending_local_changes(paths, cfg)
 
     return {"ok": False, "error": f"Unknown bridge action: {action}"}
 

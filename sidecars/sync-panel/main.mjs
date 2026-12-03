@@ -123,6 +123,8 @@ for (const [route, action] of [
   ['/api/deps-check', 'deps_check'],
   ['/api/deps-install', 'deps_install'],
   ['/api/rollback', 'rollback'],
+  ['/api/diff-item', 'diff_item'],
+  ['/api/diff-pending', 'diff_pending'],
 ]) {
   app.api(route, async (data = {}) => await callBridge(action, data), 'POST');
   if (route === '/api/state' || route === '/api/deps-check' || route === '/api/sync-progress') {

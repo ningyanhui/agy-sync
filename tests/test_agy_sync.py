@@ -1923,6 +1923,58 @@ class TestAgySync(unittest.TestCase):
             self.assertTrue((dev_a.conversations_dir / f"{cid_root}.db").exists())
             self.assertEqual(build_global_conversations_view(dev_a, load_sync_config(dev_a))["counts"]["synced"], 0)
 
+    def test_diff_viewer_item_pending_and_git_tree_resolve(self) -> None:
+        from agy_sync.bundle_sync import export_unpacked_tree_for_git
+        from agy_sync.reconcile import diff_reconcile_item, resolve_item_conflict
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            win_paths = SyncPaths.discover(home_dir=root / "win_home")
+            mac_paths = SyncPaths.discover(home_dir=root / "mac_home")
+
+            # Device A pushes skill with SKILL.md, remote-only.txt, and icon.bin
+            sk_a = win_paths.agents_dir / "skills" / "demo-skill"
+            sk_a.mkdir(parents=True)
+            (sk_a / "SKILL.md").write_text("# Demo\nline1\ncloud line\n", encoding="utf-8")
+            (sk_a / "remote-only.txt").write_text("from cloud\n", encoding="utf-8")
+            (sk_a / "icon.bin").write_bytes(b"\x00\x01\x02\x03")
+
+            cfg_a = load_sync_config(win_paths)
+            cfg_a.update({"deviceId": "dev-a", "transport": "git-repo"})
+            save_sync_config(win_paths, cfg_a)
+            sync_root = mac_paths.plugin_data_dir / "git-sync-repo" / "AntigravitySync"
+            export_unpacked_tree_for_git(win_paths, cfg_a, sync_root)
+
+            # Device B has modified SKILL.md, local-only.txt, and different icon.bin
+            sk_b = mac_paths.agents_dir / "skills" / "demo-skill"
+            sk_b.mkdir(parents=True)
+            (sk_b / "SKILL.md").write_text("# Demo\nline1\nlocal line\n", encoding="utf-8")
+            (sk_b / "local-only.txt").write_text("only local\n", encoding="utf-8")
+            (sk_b / "icon.bin").write_bytes(b"\x00\x09\x09")
+
+            cfg_b = load_sync_config(mac_paths)
+            cfg_b.update({"deviceId": "dev-b", "transport": "git-repo"})
+            save_sync_config(mac_paths, cfg_b)
+
+            # 1. panel_dispatch diff_item & diff_pending
+            item_diff = panel_dispatch("diff_item", {"itemKey": "agents-skill:demo-skill"}, paths=mac_paths)
+            self.assertTrue(item_diff["ok"])
+            self.assertEqual(item_diff["counts"], {"modified": 2, "localOnly": 1, "remoteOnly": 1, "total": 4})
+            by_path = {f["path"]: f for f in item_diff["files"]}
+            self.assertIn("-cloud line", by_path["SKILL.md"]["diffLines"])
+            self.assertIn("+local line", by_path["SKILL.md"]["diffLines"])
+            self.assertTrue(by_path["icon.bin"]["isBinary"])
+
+            pend_diff = panel_dispatch("diff_pending", {}, paths=mac_paths)
+            self.assertTrue(pend_diff["ok"])
+            self.assertGreaterEqual(pend_diff["counts"]["total"], 3)
+
+            # 2. resolve_item_conflict(..., "use_remote") works directly against unpacked git tree
+            res_use = resolve_item_conflict(mac_paths, load_sync_config(mac_paths), "agents-skill:demo-skill", "use_remote")
+            self.assertTrue(res_use["ok"])
+            self.assertEqual((sk_b / "SKILL.md").read_text(encoding="utf-8"), "# Demo\nline1\ncloud line\n")
+            self.assertTrue((sk_b / "remote-only.txt").exists())
+
 
 if __name__ == "__main__":
     unittest.main()
