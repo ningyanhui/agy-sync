@@ -315,7 +315,7 @@ def _dir_size_bytes(path: Path) -> int:
 
 
 def _collect_conv_units(sync_root: Path) -> list[tuple[Path, int]]:
-    """Collect each conversation folder (<safe_pid>/<cid>) or legacy tarball with its byte size."""
+    """Collect each non-empty conversation folder (<safe_pid>/<cid>) or legacy tarball with its byte size."""
     convs_dir = sync_root / "conversations"
     if not convs_dir.exists():
         return []
@@ -326,7 +326,12 @@ def _collect_conv_units(sync_root: Path) -> list[tuple[Path, int]]:
                 units.append((proj_dir, proj_dir.stat().st_size))
             continue
         for entry in sorted(proj_dir.iterdir(), key=lambda p: p.name):
-            units.append((entry, _dir_size_bytes(entry)))
+            if entry.is_dir():
+                if not any(f.is_file() for f in entry.rglob("*")):
+                    continue
+                units.append((entry, _dir_size_bytes(entry)))
+            elif entry.is_file():
+                units.append((entry, entry.stat().st_size))
     return units
 
 
