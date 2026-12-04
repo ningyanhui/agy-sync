@@ -2,6 +2,14 @@
 
 All notable changes to `agy-sync` are documented in this file.
 
+## [1.8.7] - 2026-12-04
+
+### Fixed
+- **Automatic Self-Healing for Stale `.git/*.lock` & Diverged Shallow Mirrors**:
+  - Automatically cleans stale `.git/shallow.lock`, `index.lock`, `HEAD.lock`, `packed-refs.lock`, `config.lock`, and `refs/**/*.lock` inside `git-sync-repo` whenever `sync_process_lock` is held.
+  - Prevents `ensure_git_mirror` from falling back to stale local commits when a remote branch exists in `git ls-remote` (if shallow fetch still fails, rebuilds `.git` cleanly and re-fetches instead of accumulating `ahead N` commits that fail with `fetch first`).
+  - Uses explicit refspec `+refs/heads/<branch>:refs/remotes/origin/<branch>` + `FETCH_HEAD` in mirror sync and `fetch first` retry recovery.
+
 ## [1.8.6] - 2026-12-04
 
 ### Fixed

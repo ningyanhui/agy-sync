@@ -261,14 +261,42 @@ def has_remote_git_changes(paths: SyncPaths, sync_config: dict[str, Any]) -> tup
     return (remote_oid != last_oid), remote_oid
 
 
-def ensure_git_mirror(
-    paths: SyncPaths,
-    repo_url: str,
-    branch: str = "main",
-    sync_config: dict[str, Any] | None = None,
-) -> tuple[Path, str]:
-    mirror = git_mirror_dir(paths)
-    mirror.mkdir(parents=True, exist_ok=True)
+def _cleanup_stale_git_locks(mirror: Path) -> list[str]:
+    """Remove stale Git lock files inside mirror/.git when sync_process_lock is held."""
+    git_dir = mirror / ".git"
+    if not git_dir.exists():
+        return []
+    removed: list[str] = []
+    candidates = [
+        git_dir / "shallow.lock",
+        git_dir / "index.lock",
+        git_dir / "HEAD.lock",
+        git_dir / "packed-refs.lock",
+        git_dir / "config.lock",
+    ]
+    refs_dir = git_dir / "refs"
+    if refs_dir.exists():
+        candidates.extend(refs_dir.rglob("*.lock"))
+    for lock_f in candidates:
+        if lock_f.exists() and lock_f.is_file():
+            try:
+                lock_f.unlink(missing_ok=True)
+                removed.append(lock_f.relative_to(git_dir).as_posix())
+            except OSError:
+                pass
+    return removed
+
+
+def _remote_branch_exists_in_ls_remote(ls_stdout: str, branch: str) -> bool:
+    target = f"refs/heads/{branch}"
+    for line in (ls_stdout or "").splitlines():
+        parts = line.strip().split()
+        if len(parts) >= 2 and parts[1] == target:
+            return True
+    return False
+
+
+def _configure_mirror_repo(mirror: Path, repo_url: str) -> None:
     if not (mirror / ".git").exists():
         res_init = _run_git(["init"], mirror)
         if res_init.returncode != 0:
@@ -285,24 +313,53 @@ def ensure_git_mirror(
     else:
         _run_git(["remote", "add", "origin", repo_url], mirror)
 
-    fetch_res = _run_git_network(["fetch", "--depth", "1", "origin", branch], mirror, repo_url, sync_config, timeout=240)
+
+def ensure_git_mirror(
+    paths: SyncPaths,
+    repo_url: str,
+    branch: str = "main",
+    sync_config: dict[str, Any] | None = None,
+) -> tuple[Path, str]:
+    mirror = git_mirror_dir(paths)
+    mirror.mkdir(parents=True, exist_ok=True)
+    _configure_mirror_repo(mirror, repo_url)
+    _cleanup_stale_git_locks(mirror)
+
+    refspec = f"+refs/heads/{branch}:refs/remotes/origin/{branch}"
+    fetch_res = _run_git_network(["fetch", "--depth", "1", "origin", refspec], mirror, repo_url, sync_config, timeout=240)
     remote_oid = ""
-    if fetch_res.returncode == 0:
-        _run_git(["clean", "-fd"], mirror)
-        co = _run_git(["checkout", "-f", "-B", branch, f"origin/{branch}"], mirror)
-        if co.returncode != 0:
-            raise RuntimeError(f"git checkout failed: {co.stderr.strip()}")
-        _run_git(["clean", "-fd"], mirror)
-        rev = _run_git(["rev-parse", "HEAD"], mirror)
-        if rev.returncode == 0:
-            remote_oid = rev.stdout.strip()
-    else:
+    if fetch_res.returncode != 0:
         ls_res = _run_git_network(["ls-remote", "--heads", "origin"], mirror, repo_url, sync_config, timeout=30, retries=2)
         if ls_res.returncode != 0:
             err = ls_res.stderr.strip() or fetch_res.stderr.strip() or "Unable to reach Git repository."
             raise RuntimeError(f"Git remote error: {err}")
-        _run_git(["checkout", "-f", "-B", branch], mirror)
-        _run_git(["clean", "-fd"], mirror)
+
+        if not _remote_branch_exists_in_ls_remote(ls_res.stdout, branch):
+            # Truly empty remote or brand-new branch
+            _run_git(["checkout", "-f", "-B", branch], mirror)
+            _run_git(["clean", "-fd"], mirror)
+            return mirror, ""
+
+        # Remote branch exists! Never fall back to stale local commits — self-heal locks and retry/rebuild.
+        _cleanup_stale_git_locks(mirror)
+        fetch_res = _run_git_network(["fetch", "--depth", "1", "origin", refspec], mirror, repo_url, sync_config, timeout=240)
+        if fetch_res.returncode != 0:
+            shutil.rmtree(mirror / ".git", ignore_errors=True)
+            _configure_mirror_repo(mirror, repo_url)
+            fetch_res = _run_git_network(["fetch", "--depth", "1", "origin", refspec], mirror, repo_url, sync_config, timeout=240)
+            if fetch_res.returncode != 0:
+                err = fetch_res.stderr.strip() or fetch_res.stdout.strip() or "git fetch failed after mirror rebuild"
+                raise RuntimeError(f"git fetch failed: {err}")
+
+    _cleanup_stale_git_locks(mirror)
+    _run_git(["clean", "-fd"], mirror)
+    co = _run_git(["checkout", "-f", "-B", branch, "FETCH_HEAD"], mirror)
+    if co.returncode != 0:
+        raise RuntimeError(f"git checkout failed: {co.stderr.strip()}")
+    _run_git(["clean", "-fd"], mirror)
+    rev = _run_git(["rev-parse", "HEAD"], mirror)
+    if rev.returncode == 0:
+        remote_oid = rev.stdout.strip()
     return mirror, remote_oid
 
 
@@ -444,10 +501,13 @@ def _commit_and_push_batch_with_recovery(
         last_err = push_res.stderr.strip() or push_res.stdout.strip()
         if not _is_non_fast_forward_err(push_res) or attempt + 1 >= retries:
             raise RuntimeError(f"git push failed: {last_err}")
-        fetch_res = _run_git_network(["fetch", "--depth", "1", "origin", branch], mirror, repo_url, sync_config, timeout=180)
+        time.sleep(1.0)
+        _cleanup_stale_git_locks(mirror)
+        refspec = f"+refs/heads/{branch}:refs/remotes/origin/{branch}"
+        fetch_res = _run_git_network(["fetch", "--depth", "1", "origin", refspec], mirror, repo_url, sync_config, timeout=180)
         if fetch_res.returncode != 0:
             raise RuntimeError(f"git push failed: {last_err}")
-        _run_git(["reset", "--mixed", f"origin/{branch}"], mirror, timeout=60)
+        _run_git(["reset", "--mixed", "FETCH_HEAD"], mirror, timeout=60)
     raise RuntimeError(f"git push failed: {last_err}")
 
 
@@ -684,7 +744,7 @@ def _run_git_repo_sync_locked(
             return d_non, d_conv
 
         dirty_non_conv, dirty_conv_units = _split_dirty_status()
-        for attempt in range(3):
+        for attempt in range(4):
             if not dirty_non_conv:
                 break
             _stage_paths_safely(mirror, dirty_non_conv)
@@ -701,8 +761,9 @@ def _run_git_repo_sync_locked(
                 _checkpoint_remote_oid(paths, sync_config, mirror)
                 pushed = True
                 break
-            if not _is_non_fast_forward_err(push_res) or attempt >= 2:
+            if not _is_non_fast_forward_err(push_res) or attempt >= 3:
                 raise RuntimeError(f"git push failed: {push_res.stderr.strip() or push_res.stdout.strip()}")
+            time.sleep(1.0)
             mirror, remote_oid = ensure_git_mirror(paths, repo_url, branch=branch, sync_config=sync_config)
             export_res = export_unpacked_tree_for_git(paths, sync_config, sync_root, target_modules=target_modules)
             dirty_non_conv, dirty_conv_units = _split_dirty_status()

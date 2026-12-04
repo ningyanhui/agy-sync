@@ -2273,6 +2273,82 @@ class TestAgySync(unittest.TestCase):
             self.assertEqual(res["globalConversationsView"]["counts"]["total"], 1)
             self.assertEqual(res["globalConversationsView"]["counts"]["remoteOnly"], 1)
 
+    def test_v187_self_heal_stale_git_locks_and_corrupted_mirror(self) -> None:
+        import shutil
+        from agy_sync.config_store import SyncPaths, load_sync_config, save_sync_config
+        from agy_sync.git_transport import git_mirror_dir, run_git_repo_sync
+
+        if not shutil.which("git"):
+            self.skipTest("git not available")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bare_remote = root / "remote.git"
+            subprocess.run(["git", "init", "--bare", "--initial-branch=main", str(bare_remote)], check=True, capture_output=True)
+
+            dev_a = SyncPaths.discover(home_dir=root / "dev_a")
+            dev_b = SyncPaths.discover(home_dir=root / "dev_b")
+
+            # Device B pushes initial rule
+            (dev_b.config_dir / "rules").mkdir(parents=True, exist_ok=True)
+            (dev_b.config_dir / "rules" / "from_b.md").write_text("# B v1\n", encoding="utf-8")
+            cfg_b = load_sync_config(dev_b)
+            cfg_b.update({
+                "syncEnabled": True,
+                "deviceId": "dev-b",
+                "transport": "git-repo",
+                "gitRepoUrl": str(bare_remote),
+                "gitBranch": "main",
+            })
+            save_sync_config(dev_b, cfg_b)
+            self.assertTrue(run_git_repo_sync(dev_b, cfg_b)["ok"])
+
+            # Device A syncs once, then Peer B advances remote
+            (dev_a.config_dir / "rules").mkdir(parents=True, exist_ok=True)
+            (dev_a.config_dir / "rules" / "from_a.md").write_text("# A v1\n", encoding="utf-8")
+            cfg_a = load_sync_config(dev_a)
+            cfg_a.update({
+                "syncEnabled": True,
+                "deviceId": "dev-a",
+                "transport": "git-repo",
+                "gitRepoUrl": str(bare_remote),
+                "gitBranch": "main",
+            })
+            save_sync_config(dev_a, cfg_a)
+            self.assertTrue(run_git_repo_sync(dev_a, load_sync_config(dev_a))["ok"])
+
+            (dev_b.config_dir / "rules" / "from_b.md").write_text("# B v2\n", encoding="utf-8")
+            self.assertTrue(run_git_repo_sync(dev_b, load_sync_config(dev_b))["ok"])
+
+            # Corrupt Device A's mirror: stack an unpushed local commit AND leave stale shallow.lock + index.lock
+            mirror_a = git_mirror_dir(dev_a)
+            (mirror_a / "stale_unpushed.txt").write_text("stale", encoding="utf-8")
+            subprocess.run(["git", "-C", str(mirror_a), "add", "-A"], check=True, capture_output=True)
+            subprocess.run(
+                ["git", "-C", str(mirror_a), "-c", "user.name=a", "-c", "user.email=a@x", "commit", "-m", "stale-local"],
+                check=True,
+                capture_output=True,
+            )
+            (mirror_a / ".git" / "shallow.lock").write_text("stale-lock", encoding="utf-8")
+            (mirror_a / ".git" / "index.lock").write_text("stale-lock", encoding="utf-8")
+
+            # Device A updates its own rule and runs sync -> must self-heal locks, reset to B's tip, and push cleanly
+            (dev_a.config_dir / "rules" / "from_a.md").write_text("# A v2\n", encoding="utf-8")
+            res = run_git_repo_sync(dev_a, load_sync_config(dev_a), direction="both")
+            self.assertTrue(res["ok"])
+            self.assertFalse((mirror_a / ".git" / "shallow.lock").exists())
+            self.assertFalse((mirror_a / ".git" / "index.lock").exists())
+            self.assertEqual((dev_a.config_dir / "rules" / "from_b.md").read_text(encoding="utf-8"), "# B v2\n")
+            st = subprocess.run(
+                ["git", "-C", str(mirror_a), "status", "--porcelain"],
+                check=True,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            ).stdout.strip()
+            self.assertEqual(st, "")
+
 
 if __name__ == "__main__":
     unittest.main()
