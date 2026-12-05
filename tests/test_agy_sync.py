@@ -2349,6 +2349,131 @@ class TestAgySync(unittest.TestCase):
             ).stdout.strip()
             self.assertEqual(st, "")
 
+    def test_v188_conversation_deletion_tombstone_two_way_sync(self) -> None:
+        import shutil
+        import sqlite3
+        from agy_sync.config_store import SyncPaths, load_sync_config, save_sync_config
+        from agy_sync.conv_sync import detect_local_deleted_conversations
+        from agy_sync.git_transport import git_mirror_dir, run_git_repo_sync
+        from agy_sync.snapshots import list_snapshots
+
+        if not shutil.which("git"):
+            self.skipTest("git not available")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bare_remote = root / "conv_del_remote.git"
+            subprocess.run(["git", "init", "--bare", str(bare_remote)], check=True, capture_output=True)
+
+            dev_a = SyncPaths.discover(home_dir=root / "del_a")
+            dev_b = SyncPaths.discover(home_dir=root / "del_b")
+
+            cid_keep = "11111111-aaaa-1111-1111-111111111111"
+            cid_del = "22222222-bbbb-2222-2222-222222222222"
+
+            def _init_conv_db(paths: SyncPaths, cids: list[str]) -> None:
+                paths.conversation_summaries_db.parent.mkdir(parents=True, exist_ok=True)
+                conn = sqlite3.connect(str(paths.conversation_summaries_db))
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS conversation_summaries ("
+                    "conversation_id TEXT PRIMARY KEY, title TEXT, project_id TEXT, workspace_uris TEXT, "
+                    "step_count INTEGER, last_modified_time TEXT, parent_conversation_id TEXT, raw_summary BLOB)"
+                )
+                for idx, cid in enumerate(cids):
+                    db_p = paths.conversations_dir / f"{cid}.db"
+                    db_p.parent.mkdir(parents=True, exist_ok=True)
+                    c_conn = sqlite3.connect(str(db_p))
+                    c_conn.execute("CREATE TABLE t (k TEXT)")
+                    c_conn.execute("INSERT INTO t VALUES (?)", (f"conv-{idx}",))
+                    c_conn.commit()
+                    c_conn.close()
+                    b_dir = paths.brain_dir / cid
+                    b_dir.mkdir(parents=True, exist_ok=True)
+                    (b_dir / "note.md").write_text(f"# {cid}\n", encoding="utf-8")
+                    conn.execute(
+                        "INSERT INTO conversation_summaries VALUES (?, ?, 'outside-of-project', '', 2, '2026-12-05T08:00:00Z', '', ?)",
+                        (cid, f"Title {idx}", b""),
+                    )
+                conn.commit()
+                conn.close()
+
+            _init_conv_db(dev_a, [cid_keep, cid_del])
+            _init_conv_db(dev_b, [])
+
+            cfg_a = load_sync_config(dev_a)
+            cfg_a.update({
+                "syncEnabled": True,
+                "deviceId": "dev-a",
+                "transport": "git-repo",
+                "gitRepoUrl": str(bare_remote),
+                "gitBranch": "main",
+                "selectedGlobalConversations": [cid_keep, cid_del],
+            })
+            save_sync_config(dev_a, cfg_a)
+            self.assertTrue(run_git_repo_sync(dev_a, load_sync_config(dev_a), direction="both")["ok"])
+
+            cfg_b = load_sync_config(dev_b)
+            cfg_b.update({
+                "syncEnabled": True,
+                "deviceId": "dev-b",
+                "transport": "git-repo",
+                "gitRepoUrl": str(bare_remote),
+                "gitBranch": "main",
+            })
+            save_sync_config(dev_b, cfg_b)
+            self.assertTrue(run_git_repo_sync(dev_b, load_sync_config(dev_b), direction="both")["ok"])
+            self.assertTrue((dev_b.conversations_dir / f"{cid_keep}.db").exists())
+            self.assertTrue((dev_b.conversations_dir / f"{cid_del}.db").exists())
+
+            # Zero false positive check when DB is missing
+            missing_paths = SyncPaths.discover(home_dir=root / "missing_db_home")
+            self.assertEqual(detect_local_deleted_conversations(missing_paths, load_sync_config(dev_a)), {})
+
+            # Device A deletes cid_del locally and syncs -> must write tombstone and remove from mirror
+            conn_a = sqlite3.connect(str(dev_a.conversation_summaries_db))
+            conn_a.execute("DELETE FROM conversation_summaries WHERE conversation_id = ?", (cid_del,))
+            conn_a.commit()
+            conn_a.close()
+            (dev_a.conversations_dir / f"{cid_del}.db").unlink()
+            shutil.rmtree(dev_a.brain_dir / cid_del, ignore_errors=True)
+
+            res_a2 = run_git_repo_sync(dev_a, load_sync_config(dev_a), direction="both")
+            self.assertTrue(res_a2["ok"])
+
+            mirror_a = git_mirror_dir(dev_a)
+            idx_a = json.loads((mirror_a / "AntigravitySync" / "conversations-index.json").read_text(encoding="utf-8"))
+            self.assertIn(cid_del, idx_a.get("deletedConversations") or {})
+            self.assertNotIn(cid_del, idx_a.get("conversations") or {})
+            self.assertIn(cid_keep, idx_a.get("conversations") or {})
+            self.assertFalse((mirror_a / "AntigravitySync" / "conversations" / "_global" / cid_del).exists())
+            st_a = subprocess.run(
+                ["git", "-C", str(mirror_a), "status", "--porcelain"],
+                check=True,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            ).stdout.strip()
+            self.assertEqual(st_a, "")
+
+            # Device B syncs -> must snapshot, delete cid_del locally, keep cid_keep, and never resurrect cid_del
+            res_b2 = run_git_repo_sync(dev_b, load_sync_config(dev_b), direction="both")
+            self.assertTrue(res_b2["ok"])
+            self.assertFalse((dev_b.conversations_dir / f"{cid_del}.db").exists())
+            self.assertFalse((dev_b.brain_dir / cid_del).exists())
+            self.assertTrue((dev_b.conversations_dir / f"{cid_keep}.db").exists())
+            self.assertGreaterEqual(len(list_snapshots(dev_b)), 1)
+
+            conn_b = sqlite3.connect(str(dev_b.conversation_summaries_db))
+            rows_b = {r[0] for r in conn_b.execute("SELECT conversation_id FROM conversation_summaries").fetchall()}
+            conn_b.close()
+            self.assertNotIn(cid_del, rows_b)
+            self.assertIn(cid_keep, rows_b)
+
+            # Another round on Device A must NOT resurrect cid_del
+            self.assertTrue(run_git_repo_sync(dev_a, load_sync_config(dev_a), direction="both")["ok"])
+            self.assertFalse((dev_a.conversations_dir / f"{cid_del}.db").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

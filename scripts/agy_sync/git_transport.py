@@ -730,10 +730,11 @@ def _run_git_repo_sync_locked(
             for line in st_res.stdout.splitlines():
                 if len(line) < 4:
                     continue
+                xy = line[:2]
                 rel_p = line[3:].strip().strip('"')
                 if " -> " in rel_p:
                     rel_p = rel_p.split(" -> ", 1)[1].strip('"')
-                if rel_p.startswith(conv_prefix):
+                if rel_p.startswith(conv_prefix) and "D" not in xy:
                     parts = rel_p[len(conv_prefix):].split("/")
                     if len(parts) >= 2:
                         d_conv.add(sync_root / "conversations" / parts[0] / parts[1])

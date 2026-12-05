@@ -2,6 +2,15 @@
 
 All notable changes to `agy-sync` are documented in this file.
 
+## [1.8.8] - 2026-12-05
+
+### Added
+- **Two-Way Conversation Deletion Sync & Anti-Resurrection**:
+  - Added `detect_local_deleted_conversations` and `delete_local_conversation` in `conv_sync.py` with zero-false-positive guards (only tombstones a conversation if `conv:<cid>` was previously synced, `conversation_summaries.db` queries cleanly, the row is absent, and `conversations/<cid>.db` does not exist).
+  - Syncs `deletedConversations` tombstones (with 90-day pruning) in `conversations-index.json` across `git-repo`, `drive-folder`, and `gdrive-cli` transports (`bundle_sync.py`), removing tombstoned archives/directories from the cloud mirror and preventing resurrection from other devices.
+  - On pull, creates a `pre-pull` snapshot (`conversation_summaries.db` included) before applying remote `deletedConversations` tombstones locally, and records `conv:<cid>` fingerprints on pull so subsequent local deletions on any device propagate cleanly.
+  - Updated `_split_dirty_status()` in `git_transport.py` to stage file deletions under `AntigravitySync/conversations/` so deleted conversation directories are cleanly removed from the Git tree.
+
 ## [1.8.7] - 2026-12-04
 
 ### Fixed

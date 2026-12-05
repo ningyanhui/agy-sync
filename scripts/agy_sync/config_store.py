@@ -67,6 +67,7 @@ def default_sync_config(os_name: str | None = None) -> dict[str, Any]:
         "selectedGlobalConversations": [],
         "excludedGlobalConversations": [],
         "pendingRemoteConvDeletes": [],
+        "deletedConversations": {},
         "knownSyncedItems": {},
         "dismissedTombstones": {},
         "pendingRemoteDeletes": {},

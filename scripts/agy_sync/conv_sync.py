@@ -12,6 +12,7 @@ import sqlite3
 import tarfile
 import tempfile
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -263,6 +264,84 @@ def is_global_conversation_selected(root_cid: str, sync_config: dict[str, Any]) 
     return root_cid in selected and root_cid not in excluded and root_cid not in pending_del
 
 
+def detect_local_deleted_conversations(paths: SyncPaths, sync_config: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Detect previously synced conversations that were deleted locally (zero false positives)."""
+    prev_hashes = sync_config.get("lastSyncedHashes") or {}
+    tracked_cids = [k[len("conv:"):] for k in prev_hashes if isinstance(k, str) and k.startswith("conv:") and k[len("conv:"):]]
+    if not tracked_cids:
+        return {}
+    if not paths.conversation_summaries_db.exists():
+        return {}
+    try:
+        conn = sqlite3.connect(f"file:{paths.conversation_summaries_db}?mode=ro", uri=True, timeout=3.0)
+        try:
+            cur = conn.execute("SELECT conversation_id FROM conversation_summaries")
+            present_in_db = {str(row[0]) for row in cur.fetchall() if row and row[0]}
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return {}
+
+    now_iso = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    device_id = str(sync_config.get("deviceId") or "")
+    tombstones: dict[str, dict[str, Any]] = {}
+    for cid in tracked_cids:
+        if cid in present_in_db:
+            continue
+        if (paths.conversations_dir / f"{cid}.db").exists():
+            continue
+        tombstones[cid] = {
+            "deletedAt": now_iso,
+            "deletedBy": device_id,
+            "reason": "local_deleted",
+        }
+    return tombstones
+
+
+def delete_local_conversation(paths: SyncPaths, cid: str, dry_run: bool = False) -> bool:
+    """Safely remove a locally stored conversation (DB row, .db file, brain dir, annotation)."""
+    if not cid:
+        return False
+    conv_db = paths.conversations_dir / f"{cid}.db"
+    brain_dir = paths.brain_dir / cid
+    ann_file = paths.annotations_dir / f"{cid}.pbtxt"
+
+    in_db = False
+    if paths.conversation_summaries_db.exists():
+        try:
+            conn = sqlite3.connect(f"file:{paths.conversation_summaries_db}?mode=ro", uri=True, timeout=3.0)
+            try:
+                cur = conn.execute("SELECT 1 FROM conversation_summaries WHERE conversation_id = ? LIMIT 1", (cid,))
+                in_db = cur.fetchone() is not None
+            finally:
+                conn.close()
+        except sqlite3.Error:
+            in_db = False
+
+    exists_any = in_db or conv_db.exists() or brain_dir.exists() or ann_file.exists()
+    if not exists_any:
+        return False
+    if dry_run:
+        return True
+
+    if in_db and paths.conversation_summaries_db.exists():
+        try:
+            conn = sqlite3.connect(str(paths.conversation_summaries_db), timeout=5.0)
+            try:
+                conn.execute("DELETE FROM conversation_summaries WHERE conversation_id = ?", (cid,))
+                conn.commit()
+            finally:
+                conn.close()
+        except sqlite3.Error:
+            pass
+
+    conv_db.unlink(missing_ok=True)
+    if brain_dir.exists():
+        shutil.rmtree(brain_dir, ignore_errors=True)
+    ann_file.unlink(missing_ok=True)
+    return True
+
+
 def list_local_conversations(paths: SyncPaths, sync_config: dict[str, Any]) -> list[dict[str, Any]]:
     """Read conversation_summaries.db (read-only) and attach canonical project IDs."""
     db_path = paths.conversation_summaries_db
@@ -323,6 +402,7 @@ def export_eligible_conversations(
     include_projects: bool = True,
     remote_mirror_dir: Path | None = None,
     force_export: bool = False,
+    deleted_cids: set[str] | None = None,
 ) -> dict[str, Any]:
     """Export changed conversations into per-conversation .tar.gz archives and return index."""
     staging_conv_dir.mkdir(parents=True, exist_ok=True)
@@ -337,9 +417,13 @@ def export_eligible_conversations(
 
     for item in convs:
         cid = item["conversationId"]
+        if deleted_cids and cid in deleted_cids:
+            continue
         canon_pid = item["canonicalProjectId"]
         if canon_pid == "_global":
             root_cid = _resolve_root_cid(cid, parent_map)
+            if deleted_cids and root_cid in deleted_cids:
+                continue
             if not include_global or not is_global_conversation_selected(root_cid, sync_config):
                 continue
         else:
@@ -440,6 +524,7 @@ def export_conversations_unpacked(
     include_projects: bool = True,
     force_export: bool = False,
     max_single_file_bytes: int = MAX_SINGLE_GIT_FILE_BYTES,
+    deleted_cids: set[str] | None = None,
 ) -> dict[str, Any]:
     """Export changed conversations as unpacked directories (preserving 100% of brain/ incl. .system_generated & scratch)."""
     conv_root_dir.mkdir(parents=True, exist_ok=True)
@@ -455,9 +540,13 @@ def export_conversations_unpacked(
 
     for item in convs:
         cid = item["conversationId"]
+        if deleted_cids and cid in deleted_cids:
+            continue
         canon_pid = item["canonicalProjectId"]
         if canon_pid == "_global":
             root_cid = _resolve_root_cid(cid, parent_map)
+            if deleted_cids and root_cid in deleted_cids:
+                continue
             if not include_global or not is_global_conversation_selected(root_cid, sync_config):
                 continue
         else:
@@ -620,6 +709,7 @@ def import_conversation_dir(
     dry_run: bool = False,
     parent_map: dict[str, str] | None = None,
     preferred_project_ids: dict[str, str] | None = None,
+    deleted_cids: set[str] | None = None,
 ) -> dict[str, Any]:
     """Import a single unpacked conversation directory (with conversation.db or conversation.db.gz)."""
     meta_file = src_dir / "conv-meta.json"
@@ -636,6 +726,13 @@ def import_conversation_dir(
     if cid not in pmap and row.get("parent_conversation_id"):
         pmap[cid] = str(row.get("parent_conversation_id") or "")
     root_cid = _resolve_root_cid(cid, pmap) if canon_pid == "_global" else cid
+    if deleted_cids and (cid in deleted_cids or root_cid in deleted_cids):
+        return {
+            "conversationId": cid,
+            "rootConversationId": root_cid,
+            "action": "skipped_deleted",
+            "canonicalProjectId": canon_pid,
+        }
 
     if canon_pid == "_global":
         if not (sync_config.get("modules") or {}).get("globalConversations", True):
@@ -831,6 +928,7 @@ def import_conversation_archive(
     dry_run: bool = False,
     parent_map: dict[str, str] | None = None,
     preferred_project_ids: dict[str, str] | None = None,
+    deleted_cids: set[str] | None = None,
 ) -> dict[str, Any]:
     """Import a single conversation .tar.gz if its project exists locally (or is _global)."""
     with tarfile.open(archive_path, "r:gz") as tar, tempfile.TemporaryDirectory() as tmp_dir:
@@ -852,6 +950,7 @@ def import_conversation_archive(
             dry_run=dry_run,
             parent_map=parent_map,
             preferred_project_ids=preferred_project_ids,
+            deleted_cids=deleted_cids,
         )
 
 
@@ -968,11 +1067,16 @@ def build_global_conversations_view(
         else:
             remote_conv_index = {}
 
+    deleted_convs = set((remote_conv_index or {}).get("deletedConversations") or {})
+    deleted_convs |= set(sync_config.get("deletedConversations") or {})
+
     local_convs = [c for c in list_local_conversations(paths, sync_config) if c.get("canonicalProjectId") == "_global"]
     remote_convs_map = {
         str(cid): entry
         for cid, entry in ((remote_conv_index or {}).get("conversations") or {}).items()
-        if isinstance(entry, dict) and (entry.get("canonicalProjectId") or "_global") == "_global"
+        if isinstance(entry, dict)
+        and (entry.get("canonicalProjectId") or "_global") == "_global"
+        and str(cid) not in deleted_convs
     }
     cache_dirs = [resolve_remote_cache_dir(paths, sync_config)]
     if paths.staging_pull_dir not in cache_dirs:
@@ -987,7 +1091,7 @@ def build_global_conversations_view(
             except Exception:
                 continue
             mcid = str(m.get("conversationId") or meta_f.parent.name)
-            if mcid and mcid not in remote_convs_map and (m.get("canonicalProjectId") or "_global") == "_global":
+            if mcid and mcid not in remote_convs_map and mcid not in deleted_convs and (m.get("canonicalProjectId") or "_global") == "_global":
                 mrow = m.get("row") or {}
                 remote_convs_map[mcid] = {
                     "conversationId": mcid,

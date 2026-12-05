@@ -9,12 +9,15 @@ import os
 import shutil
 import tarfile
 import tempfile
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 from .config_store import load_sync_config, save_sync_config, utc_now_iso
 from .conv_sync import (
     _resolve_root_cid,
+    delete_local_conversation,
+    detect_local_deleted_conversations,
     ensure_synced_projects_registered,
     export_conversations_unpacked,
     export_eligible_conversations,
@@ -61,6 +64,47 @@ def _effective_modules(sync_config: dict[str, Any], target_modules: list[str] | 
         return mods
     allowed = set(str(x) for x in target_modules if x)
     return {k: (k in allowed and bool(mods.get(k, k != "secrets"))) for k in set(mods.keys()) | allowed}
+
+
+def _load_remote_deleted_convs(conv_idx_path: Path) -> dict[str, dict[str, Any]]:
+    if not conv_idx_path.exists():
+        return {}
+    try:
+        data = json.loads(conv_idx_path.read_text(encoding="utf-8"))
+        raw = data.get("deletedConversations")
+        return {str(k): v for k, v in raw.items() if k and isinstance(v, dict)} if isinstance(raw, dict) else {}
+    except Exception:
+        return {}
+
+
+def _prune_conv_tombstones(tombstones: dict[str, dict[str, Any]], max_age_days: int = 90) -> dict[str, dict[str, Any]]:
+    cutoff = datetime.now(timezone.utc) - timedelta(days=max_age_days)
+    kept: dict[str, dict[str, Any]] = {}
+    for cid, meta in (tombstones or {}).items():
+        if not cid or not isinstance(meta, dict):
+            continue
+        ts = str(meta.get("deletedAt") or "")
+        if ts:
+            try:
+                dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                if dt < cutoff:
+                    continue
+            except ValueError:
+                pass
+        kept[str(cid)] = meta
+    return kept
+
+
+def _purge_conv_from_sync_root(conv_dir: Path, cid: str) -> None:
+    if not conv_dir.exists() or not cid:
+        return
+    for sub in conv_dir.iterdir():
+        if not sub.is_dir():
+            continue
+        shutil.rmtree(sub / cid, ignore_errors=True)
+        (sub / f"{cid}.tar.gz").unlink(missing_ok=True)
 
 
 def _module_matches_logical(logical: str, active_modules: set[str]) -> bool:
@@ -541,6 +585,28 @@ def prepare_push(
 
     conv_summary = {"exportedCount": 0, "totalIndexed": 0}
     if do_convs:
+        local_conv_tombstones = detect_local_deleted_conversations(paths, sync_config)
+        prev_conv_entries: dict[str, Any] = {}
+        prev_deleted_convs: dict[str, dict[str, Any]] = {}
+        prev_conv_file = remote_cache_dir / "conversations-index.json"
+        if not prev_conv_file.exists() and remote_cache_dir != paths.staging_pull_dir:
+            prev_conv_file = paths.staging_pull_dir / "conversations-index.json"
+        if prev_conv_file.exists():
+            try:
+                prev_conv_data = json.loads(prev_conv_file.read_text(encoding="utf-8"))
+                prev_conv_entries = prev_conv_data.get("conversations") or {}
+                raw_del = prev_conv_data.get("deletedConversations")
+                if isinstance(raw_del, dict):
+                    prev_deleted_convs = {str(k): v for k, v in raw_del.items() if k and isinstance(v, dict)}
+            except Exception:
+                prev_conv_entries = {}
+        merged_deleted_convs = _prune_conv_tombstones({
+            **(sync_config.get("deletedConversations") or {}),
+            **prev_deleted_convs,
+            **local_conv_tombstones,
+        })
+        deleted_cid_set = set(merged_deleted_convs.keys())
+
         conv_index = export_eligible_conversations(
             paths,
             sync_config,
@@ -549,18 +615,12 @@ def prepare_push(
             include_projects=do_proj_convs if include_conversations is None else True,
             remote_mirror_dir=remote_mirror_dir,
             force_export=force_conv_export,
+            deleted_cids=deleted_cid_set,
         )
-        prev_conv_entries: dict[str, Any] = {}
-        prev_conv_file = remote_cache_dir / "conversations-index.json"
-        if not prev_conv_file.exists() and remote_cache_dir != paths.staging_pull_dir:
-            prev_conv_file = paths.staging_pull_dir / "conversations-index.json"
-        if prev_conv_file.exists():
-            try:
-                prev_conv_entries = (json.loads(prev_conv_file.read_text(encoding="utf-8")).get("conversations")) or {}
-            except Exception:
-                prev_conv_entries = {}
-        merged_convs: dict[str, Any] = dict(prev_conv_entries)
+        merged_convs: dict[str, Any] = {k: v for k, v in prev_conv_entries.items() if k not in deleted_cid_set}
         for cid, local_entry in (conv_index.get("conversations") or {}).items():
+            if cid in deleted_cid_set:
+                continue
             prev_entry = merged_convs.get(cid)
             if not isinstance(prev_entry, dict):
                 merged_convs[cid] = local_entry
@@ -574,8 +634,9 @@ def prepare_push(
         merged_convs, dropped_conv_cids = _filter_pending_conv_deletes(merged_convs, pending_conv_del)
 
         merged_conv_index = {
-            "schemaVersion": 1,
+            "schemaVersion": 2,
             "conversations": merged_convs,
+            "deletedConversations": merged_deleted_convs,
             "exported": conv_index.get("exported") or [],
         }
         conv_index_path = staging / "conversations-index.json"
@@ -588,6 +649,8 @@ def prepare_push(
             })
         for cid, entry in (conv_index.get("conversations") or {}).items():
             new_hashes[f"conv:{cid}"] = entry["fingerprint"]
+        for dcid in deleted_cid_set:
+            new_hashes.pop(f"conv:{dcid}", None)
         conv_summary = {
             "exportedCount": len(conv_index.get("exported") or []),
             "totalIndexed": len(merged_convs),
@@ -771,12 +834,15 @@ def plan_pull(
         }
         excluded_global = {str(x) for x in (sync_config.get("excludedGlobalConversations") or []) if x}
         pending_conv_del = {str(x) for x in (sync_config.get("pendingRemoteConvDeletes") or []) if x}
+        deleted_conv_set = set((conv_idx.get("deletedConversations") or {}).keys()) | set((sync_config.get("deletedConversations") or {}).keys())
         for cid, entry in conv_map.items():
+            if str(cid) in deleted_conv_set:
+                continue
             pid = entry.get("canonicalProjectId", "_global")
             if pid == "_global":
                 if include_global:
                     rcid = _resolve_root_cid(str(cid), rem_parent_map)
-                    if rcid not in excluded_global and rcid not in pending_conv_del:
+                    if rcid not in excluded_global and rcid not in pending_conv_del and rcid not in deleted_conv_set:
                         conv_downloads.append(entry["archiveRel"])
             elif not include_proj:
                 continue
@@ -982,16 +1048,34 @@ def apply_pull(
     conv_results: list[dict[str, Any]] = []
     registered_projects: list[dict[str, Any]] = []
     conv_root = pull_dir / "conversations"
+    all_deleted_convs: dict[str, dict[str, Any]] = dict(sync_config.get("deletedConversations") or {})
     if (modules.get("conversations", True) or modules.get("globalConversations", True)) and conv_root.exists():
         indexed_rels: dict[str, str] = {}
+        indexed_fps: dict[str, str] = {}
         conv_idx_file = pull_dir / "conversations-index.json"
         rem_parent_map = _load_remote_parent_map(conv_idx_file)
+        remote_deleted_convs = _load_remote_deleted_convs(conv_idx_file)
+        local_conv_tombstones = detect_local_deleted_conversations(paths, sync_config)
+        all_deleted_convs = _prune_conv_tombstones({
+            **all_deleted_convs,
+            **remote_deleted_convs,
+            **local_conv_tombstones,
+        })
+        deleted_cid_set = set(all_deleted_convs.keys())
+        for dcid in remote_deleted_convs:
+            delete_local_conversation(paths, dcid, dry_run=dry_run)
+        for dcid in deleted_cid_set:
+            new_hashes.pop(f"conv:{dcid}", None)
+
         if conv_idx_file.exists():
             try:
                 raw_idx = json.loads(conv_idx_file.read_text(encoding="utf-8")).get("conversations") or {}
                 for cid_key, entry in raw_idx.items():
-                    if isinstance(entry, dict) and entry.get("archiveRel"):
-                        indexed_rels[str(cid_key)] = str(entry["archiveRel"])
+                    if isinstance(entry, dict):
+                        if entry.get("archiveRel"):
+                            indexed_rels[str(cid_key)] = str(entry["archiveRel"])
+                        if entry.get("fingerprint"):
+                            indexed_fps[str(cid_key)] = str(entry["fingerprint"])
             except Exception:
                 indexed_rels = {}
 
@@ -1002,8 +1086,13 @@ def apply_pull(
                 canonical_arc = pull_dir / canonical_rel
                 if canonical_arc.exists() and arc.resolve() != canonical_arc.resolve():
                     continue
-            res = import_conversation_archive(paths, sync_config, arc, local_projects, dry_run=dry_run, parent_map=rem_parent_map)
+            res = import_conversation_archive(
+                paths, sync_config, arc, local_projects, dry_run=dry_run, parent_map=rem_parent_map, deleted_cids=deleted_cid_set
+            )
             conv_results.append(res)
+            rcid = str(res.get("conversationId") or cid_stem)
+            if res.get("action") in ("imported", "unchanged", "kept_local") and rcid not in deleted_cid_set and indexed_fps.get(rcid):
+                new_hashes[f"conv:{rcid}"] = indexed_fps[rcid]
         if modules.get("conversations", True):
             registered_projects = ensure_synced_projects_registered(paths, sync_config, local_projects, dry_run=dry_run)
 
@@ -1016,6 +1105,7 @@ def apply_pull(
     if not dry_run:
         sync_config["lastPullAt"] = utc_now_iso()
         sync_config["lastSyncedHashes"] = new_hashes
+        sync_config["deletedConversations"] = all_deleted_convs
         # Update knownSyncedItems for all active non-excluded items present after pull
         known = dict(sync_config.get("knownSyncedItems") or {})
         post_items = build_local_items_manifest(paths, sync_config)
@@ -1217,11 +1307,24 @@ def export_unpacked_tree_for_git(
     if do_convs:
         conv_idx_path = sync_root / "conversations-index.json"
         existing_conv_idx: dict[str, Any] = {}
+        existing_deleted_convs: dict[str, dict[str, Any]] = {}
         if conv_idx_path.exists():
             try:
-                existing_conv_idx = json.loads(conv_idx_path.read_text(encoding="utf-8")).get("conversations") or {}
+                existing_conv_data = json.loads(conv_idx_path.read_text(encoding="utf-8"))
+                existing_conv_idx = existing_conv_data.get("conversations") or {}
+                raw_del = existing_conv_data.get("deletedConversations")
+                if isinstance(raw_del, dict):
+                    existing_deleted_convs = {str(k): v for k, v in raw_del.items() if k and isinstance(v, dict)}
             except Exception:
                 existing_conv_idx = {}
+
+        local_conv_tombstones = detect_local_deleted_conversations(paths, sync_config)
+        merged_deleted_convs = _prune_conv_tombstones({
+            **(sync_config.get("deletedConversations") or {}),
+            **existing_deleted_convs,
+            **local_conv_tombstones,
+        })
+        deleted_cid_set = set(merged_deleted_convs.keys())
 
         conv_res = export_conversations_unpacked(
             paths,
@@ -1229,16 +1332,27 @@ def export_unpacked_tree_for_git(
             sync_root / "conversations",
             include_global=bool(modules.get("globalConversations", True)),
             include_projects=bool(modules.get("conversations", True)),
+            deleted_cids=deleted_cid_set,
         )
-        merged_convs = dict(existing_conv_idx)
+        merged_convs = {k: v for k, v in existing_conv_idx.items() if k not in deleted_cid_set}
         merged_convs.update(conv_res.get("conversations") or {})
         pending_conv_del = {str(x) for x in (sync_config.get("pendingRemoteConvDeletes") or []) if x}
         merged_convs, dropped_conv_cids = _filter_pending_conv_deletes(merged_convs, pending_conv_del)
         for dcid in dropped_conv_cids:
-            shutil.rmtree(sync_root / "conversations" / "_global" / dcid, ignore_errors=True)
-            (sync_root / "conversations" / "_global" / f"{dcid}.tar.gz").unlink(missing_ok=True)
+            _purge_conv_from_sync_root(sync_root / "conversations", dcid)
+        for dcid in deleted_cid_set:
+            _purge_conv_from_sync_root(sync_root / "conversations", dcid)
+            new_hashes.pop(f"conv:{dcid}", None)
         conv_idx_path.write_text(
-            json.dumps({"schemaVersion": 2, "conversations": merged_convs}, indent=2, ensure_ascii=False) + "\n",
+            json.dumps(
+                {
+                    "schemaVersion": 2,
+                    "conversations": merged_convs,
+                    "deletedConversations": merged_deleted_convs,
+                },
+                indent=2,
+                ensure_ascii=False,
+            ) + "\n",
             encoding="utf-8",
         )
         for cid, entry in (conv_res.get("conversations") or {}).items():
@@ -1403,8 +1517,33 @@ def apply_pull_from_git_tree(
     conv_results: list[dict[str, Any]] = []
     registered_projects: list[dict[str, Any]] = []
     conv_root = sync_root / "conversations"
+    all_deleted_convs: dict[str, dict[str, Any]] = dict(sync_config.get("deletedConversations") or {})
     if (modules.get("conversations", True) or modules.get("globalConversations", True)) and conv_root.exists():
-        rem_parent_map = _load_remote_parent_map(sync_root / "conversations-index.json")
+        conv_idx_file = sync_root / "conversations-index.json"
+        rem_parent_map = _load_remote_parent_map(conv_idx_file)
+        remote_deleted_convs = _load_remote_deleted_convs(conv_idx_file)
+        local_conv_tombstones = detect_local_deleted_conversations(paths, sync_config)
+        all_deleted_convs = _prune_conv_tombstones({
+            **all_deleted_convs,
+            **remote_deleted_convs,
+            **local_conv_tombstones,
+        })
+        deleted_cid_set = set(all_deleted_convs.keys())
+        for dcid in remote_deleted_convs:
+            delete_local_conversation(paths, dcid, dry_run=dry_run)
+        for dcid in deleted_cid_set:
+            new_hashes.pop(f"conv:{dcid}", None)
+
+        indexed_fps: dict[str, str] = {}
+        if conv_idx_file.exists():
+            try:
+                raw_idx = json.loads(conv_idx_file.read_text(encoding="utf-8")).get("conversations") or {}
+                for cid_key, entry in raw_idx.items():
+                    if isinstance(entry, dict) and entry.get("fingerprint"):
+                        indexed_fps[str(cid_key)] = str(entry["fingerprint"])
+            except Exception:
+                indexed_fps = {}
+
         pref_pids = _compute_preferred_project_ids(conv_root)
         imported_cids: set[str] = set()
         for meta_f in sorted(conv_root.rglob("conv-meta.json")):
@@ -1418,8 +1557,19 @@ def apply_pull_from_git_tree(
                 dry_run=dry_run,
                 parent_map=rem_parent_map,
                 preferred_project_ids=pref_pids,
+                deleted_cids=deleted_cid_set,
             )
             conv_results.append(res)
+            rcid = str(res.get("conversationId") or c_dir.name)
+            if res.get("action") in ("imported", "unchanged", "kept_local") and rcid not in deleted_cid_set:
+                fp = indexed_fps.get(rcid)
+                if not fp:
+                    try:
+                        fp = str(json.loads(meta_f.read_text(encoding="utf-8")).get("fingerprint") or "")
+                    except Exception:
+                        fp = ""
+                if fp:
+                    new_hashes[f"conv:{rcid}"] = fp
         for arc in sorted(conv_root.rglob("*.tar.gz")):
             cid_stem = arc.name[:-len(".tar.gz")] if arc.name.endswith(".tar.gz") else arc.stem
             if cid_stem in imported_cids:
@@ -1432,8 +1582,12 @@ def apply_pull_from_git_tree(
                 dry_run=dry_run,
                 parent_map=rem_parent_map,
                 preferred_project_ids=pref_pids,
+                deleted_cids=deleted_cid_set,
             )
             conv_results.append(res)
+            rcid = str(res.get("conversationId") or cid_stem)
+            if res.get("action") in ("imported", "unchanged", "kept_local") and rcid not in deleted_cid_set and indexed_fps.get(rcid):
+                new_hashes[f"conv:{rcid}"] = indexed_fps[rcid]
         if modules.get("conversations", True):
             registered_projects = ensure_synced_projects_registered(paths, sync_config, local_projects, dry_run=dry_run)
 
@@ -1454,6 +1608,7 @@ def apply_pull_from_git_tree(
         sync_config["lastPullAt"] = utc_now_iso()
         sync_config["lastSyncedTransport"] = sync_config.get("transport", "git-repo")
         sync_config["lastSyncedHashes"] = new_hashes
+        sync_config["deletedConversations"] = all_deleted_convs
         known = dict(sync_config.get("knownSyncedItems") or {})
         post_items = build_local_items_manifest(paths, sync_config)
         now_iso = sync_config["lastPullAt"]
